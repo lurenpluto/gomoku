@@ -231,6 +231,9 @@ Deno.test("模拟 Verify Hub 和 Control Panel，含四种回调、重放、邀�
     owner: "alice",
     instance: "gomoku.test@alice",
     zone: "test.invalid",
+    chat: () => {
+      throw Error("好友对局不应请求模型");
+    },
     async verify(t) {
       if (simulateResume) {
         await delay(15);

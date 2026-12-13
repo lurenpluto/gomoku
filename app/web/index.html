@@ -31,6 +31,9 @@
         <path
           d="M9 15l6-6m-5-3 2-2a5.7 5.7 0 0 1 8 8l-2 2m-4 4-2 2a5.7 5.7 0 0 1-8-8l2-2" />
       </symbol>
+      <symbol id="spark" viewBox="0 0 24 24">
+        <path d="M10 4Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 4ZM19 2v6m-3-3h6"/>
+      </symbol>
       <symbol id="check" viewBox="0 0 24 24">
         <path d="m4 12 5 5L20 6" />
       </symbol>
@@ -77,6 +80,10 @@
             <h1 id="title" aria-live="polite">正在读取棋局</h1>
             <p id="subtitle"></p>
             <nav id="games" aria-label="可继续的对局" hidden></nav>
+            <div id="opponents" role="group" aria-label="选择对手" hidden>
+              <button id="friend" aria-pressed="true"><svg><use href="#plus"/></svg>邀请好友</button>
+              <button id="computer" aria-pressed="false"><svg><use href="#spark"/></svg>人机对战</button>
+            </div>
             <div class="versus" id="seats" hidden>
               <div class="player"
                 id="black"><i class="stone black"></i><div><b>我</b><small>执黑</small></div></div>
@@ -93,6 +100,7 @@
                 spellcheck="false">
             </div>
             <input id="invite" readonly aria-label="邀请链接" hidden>
+            <p id="aiInfo" role="status" hidden></p>
             <button id="action" class="primary" hidden
               disabled><svg><use href="#plus"/></svg><span></span></button>
             <a id="back" href="/" hidden>我的对局</a>
@@ -116,7 +124,8 @@
         aria-label="关闭"><svg><use href="#close"/></svg></button>
       <h2>对弈规则</h2>
       <ol>
-        <li>房主执黑，好友执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
+        <li>房主执黑，好友或 AI 执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
+        <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过 15 秒时由本地棋手接管该手。可在通信记录中查看实际来源。</li>
         <li>横、竖或斜向连续五子及以上即获胜。自由规则，无禁手。棋盘落满无人获胜则为和棋。</li>
         <li>每局仅有一个白方席位。邀请链接和棋局自建房起保留 24 小时，认输结束本局。</li>
         <li>离开棋盘不会结束对局。打开“我的对局”可继续未结束的棋局。受邀账号若已退出登录，请重新打开原邀请链接。</li>
@@ -129,6 +138,7 @@
       <h2>通信记录</h2>
       <p id="environment"></p>
       <p id="roomInfo"></p>
+      <p id="aiSummary" hidden></p>
       <section id="timings" hidden>
         <div class="sample"><b id="turnTrace"></b><span>单位 ms</span></div>
         <dl>
@@ -145,6 +155,7 @@
         <summary>如何读这些耗时</summary>
         <p>本端确认从发起提交算到本设备收到更新。服务端提交包含鉴权、规则检查和写入。通知就绪从写入算到服务器准备推送或返回更新，内核模式包含等待 kmsg 确认的时间。对方设备的网络与显示耗时另计。</p>
         <p>分享回调按同一棋局的鉴权时间窗统计，可能涉及并发请求。快照回查、对方落子或缺少样本时，不适用的数字显示为横线。</p>
+        <p>AI 选点耗时单独统计，从发起 AICC 请求到收到答复、报错或停止等待。Token 取自系统上报，缺失项不计入总和。超时或认输后系统仍可能计费。</p>
       </details>
       <p id="retention">本浏览器保留最近 4 份对局记录，每份最多 512 条，到期后下次打开清理。导出不含身份、邀请链接或棋谱。</p>
       <div class="logActions">

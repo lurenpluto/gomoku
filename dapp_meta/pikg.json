@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "output_dir": "../dapp_dist",
-  "pikg_file": "gomoku-0.1.2.pikg",
+  "pikg_file": "gomoku-0.2.0.pikg",
   "sub_pkgs": {
     "script": {
       "required": true,

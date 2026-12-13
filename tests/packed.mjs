@@ -80,7 +80,9 @@ globalThis.fetch = async (input, init) => {
   try {
     const { method, params, sys } = JSON.parse(init.body);
     observed.push(method);
-    const serviceName = method === "resource.share.issue"
+    const serviceName = method === "helper.llm_chat"
+      ? "aicc"
+      : method === "resource.share.issue"
       ? "control-panel"
       : "verify-hub";
     assert.equal(String(input), "http://test.invalid:3180/kapi/" + serviceName);
@@ -94,6 +96,43 @@ globalThis.fetch = async (input, init) => {
       return response({ session_token: service, refresh_token: "fixture" });
     }
     assert.equal(sys[1], service);
+    if (method === "helper.llm_chat") {
+      assert.equal(params.logical_model, "llm.chat");
+      assert.equal(params.execution_mode, "immediate");
+      assert.equal(params.requirements.json_schema, true);
+      assert.equal(params.disable.web_search, true);
+      assert.equal(params.response_format.type, "json_schema");
+      assert.equal(params.response_format.json_schema.strict, true);
+      assert.match(params.idempotency_key, /^[0-9a-f]{64}$/);
+      assert.doesNotMatch(
+        JSON.stringify(params),
+        /alice|inv-packed|fixture|did:|private/,
+      );
+      const choices =
+        params.response_format.json_schema.schema.properties.point.enum;
+      assert.equal(choices.length, 8);
+      if (observed.filter((m) => m === method).length === 2) {
+        return Response.json({
+          error: "private",
+          code: "quota_exhausted",
+          data: { code: "quota_exhausted", message: "private" },
+          sys: [sys[0]],
+        });
+      }
+      return response({
+        status: "succeeded",
+        task_id: "private",
+        message: {
+          role: "assistant",
+          content: [{
+            type: "text",
+            text: JSON.stringify({ point: choices[2] }),
+          }],
+        },
+        usage: { input_tokens: 101, output_tokens: 5, total_tokens: 106 },
+        route_trace: { attempts: [], final_model: "test-model@private" },
+      });
+    }
     if (method === "verify_token") {
       assert.deepEqual(params.expected_target, target);
       return response([owner, guest].includes(params.session_token));
@@ -171,6 +210,41 @@ try {
     revision: 2,
   });
   assert.deepEqual((await request(path, owner)).moves, [112, 113]);
+  await request("", guest, { opponent: "ai" }, 403);
+  const aiRoom = await request("", owner, { opponent: "ai" }, 201);
+  assert.ok(aiRoom.ai && !aiRoom.invitation);
+  const aiPath = "/" + aiRoom.id;
+  await request(aiPath, guest, undefined, 403);
+  assert.equal(observed.filter((m) => m === "resource.share.issue").length, 1);
+  for (const revision of [1, 3]) {
+    await request(aiPath + "/play", owner, {
+      type: "move",
+      point: revision === 1 ? 112 : 0,
+      revision,
+    });
+    const response = await http(
+      base + "/api/rooms" + aiPath + "?after=" + (revision + 1),
+      {
+        headers: { "x-gomoku": "1", authorization: "Bearer " + owner },
+        signal: AbortSignal.timeout(4000),
+      },
+    );
+    if (failure) throw failure;
+    const update = await response.json();
+    assert.equal(update.state.revision, revision + 2);
+    assert.equal(update.trace.transport, "ai");
+    assert.equal(update.trace.side, "white");
+    assert.doesNotMatch(JSON.stringify(update), /private|fixture|alice/);
+    if (revision === 1) {
+      assert.equal(update.trace.ai.source, "aicc");
+      assert.equal(update.trace.ai.totalTokens, 106);
+      assert.equal(update.trace.ai.model, "test-model");
+    } else {
+      assert.equal(update.trace.ai.source, "fallback");
+      assert.equal(update.trace.ai.reason, "quota_exhausted");
+    }
+  }
+  assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 2);
   console.log("PIKG / AppService SDK + mock kRPC", observed);
 } finally {
   if (failure) console.error(failure);

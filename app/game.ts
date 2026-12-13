@@ -14,6 +14,7 @@ export type Actor = {
   share?: string;
   expires?: number;
 };
+export const computer: Actor = { id: "system:aicc", owner: false };
 export type Room = {
   id: string;
   host: string;
@@ -57,8 +58,13 @@ export function sameSecret(expected: string, value: unknown) {
     );
 }
 
+export function isComputer(room: Room) {
+  return room.guest === computer.id;
+}
+
 function occupiedSeat(room: Room, player: Actor): Color | undefined {
   if (player.owner && room.host === player.id) return "black";
+  if (isComputer(room)) return player === computer ? "white" : undefined;
   if (
     room.guest === player.id &&
     (room.share ? room.share === player.share : !player.share)
@@ -99,6 +105,7 @@ export function view(room: Room, player: Actor) {
     expires,
     waiting,
     turn,
+    ...(isComputer(room) && { ai: true }),
     invitation: waiting && me === "black" ? room.invitation : undefined,
   };
 }
@@ -192,7 +199,15 @@ export class Rooms {
         !occupiedSeat(room, player)
       ) continue;
       const { id, me, waiting, turn, moves, expires } = view(room, player);
-      games.push({ id, me, waiting, turn, count: moves.length, expires });
+      games.push({
+        id,
+        me,
+        waiting,
+        turn,
+        count: moves.length,
+        expires,
+        ...(isComputer(room) && { ai: true }),
+      });
     }
     return games.sort((a, b) => Number(a.waiting) - Number(b.waiting));
   }

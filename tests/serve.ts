@@ -1,4 +1,46 @@
 import { listen } from "../app/server.ts";
 import { development } from "../dev.ts";
+import { delay } from "./support.ts";
 const server = listen(development(), "127.0.0.1", 0);
-console.log(server.addr.port);
+const { rooms, kernel } = development();
+const installed = listen(
+  {
+    rooms,
+    kernel,
+    platform: {
+      owner: "alice",
+      instance: "gomoku@alice",
+      zone: "zone.invalid",
+      verify: (token) => Promise.resolve(token.startsWith("test.")),
+      issue: () => {
+        throw Error("unexpected invite");
+      },
+      async chat(q) {
+        const input = q.messages[0].content[0];
+        if (input.type !== "text") throw Error();
+        const { moves, choices } = JSON.parse(input.text.split("\n").at(-1)!);
+        await delay(550);
+        if (moves.length === 3) throw { code: "quota_exhausted" };
+        return {
+          status: "succeeded",
+          task_id: "private-task",
+          usage: { input_tokens: 120, output_tokens: 8 },
+          message: {
+            role: "assistant",
+            content: [{
+              type: "text",
+              text: JSON.stringify({ point: choices[0] }),
+            }],
+          },
+          route_trace: {
+            attempts: [],
+            final_model: "test-model@private-provider",
+          },
+        };
+      },
+    },
+  },
+  "127.0.0.1",
+  0,
+);
+console.log(server.addr.port, installed.addr.port);

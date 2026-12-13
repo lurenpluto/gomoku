@@ -19,6 +19,52 @@ function stats(values) {
   return +median.toFixed(2) + " / " + sorted[Math.ceil(n * .95) - 1];
 }
 
+export function compareAI(log) {
+  if (log?.schemaVersion !== 2 || !Array.isArray(log.events)) {
+    throw Error("请使用人机对战的 JSON 记录");
+  }
+  const moves = new Map();
+  for (const { kind, revision, trace } of log.events) {
+    if (
+      kind === "update" && trace?.ai && trace.transport === "ai" &&
+      trace.side === "white" && trace.action === "move" &&
+      trace.revision === revision
+    ) {
+      moves.set(revision, trace.ai);
+    }
+  }
+  if (!moves.size) throw Error("记录中没有可统计的 AI 落子");
+  const samples = [...moves.values()];
+  const calls = samples.filter((a) => Number.isFinite(a.callMs));
+  const reported = calls.filter((a) => Number.isFinite(a.totalTokens));
+  const groups = new Map();
+  for (const ai of samples) {
+    const key = [ai.source, ai.model, ai.reason].join("|");
+    const group = groups.get(key) ?? [];
+    group.push(ai);
+    groups.set(key, group);
+  }
+  const rows = [...groups.values()].map((group) => ({
+    "来源": group[0].source,
+    "模型": group[0].model ?? "—",
+    "原因": group[0].reason ?? "—",
+    "手数": group.length,
+    "调用中位数 / P95 (ms)": stats(group.map((a) => a.callMs)),
+    "输入 Token 中位数 / P95": stats(group.map((a) => a.inputTokens)),
+    "输出 Token 中位数 / P95": stats(group.map((a) => a.outputTokens)),
+  }));
+  return {
+    rows,
+    decisions: moves.size,
+    calls: calls.length,
+    selected: calls.filter((a) => a.source === "aicc").length,
+    reported: reported.length,
+    tokens: reported.length
+      ? reported.reduce((sum, a) => sum + a.totalTokens, 0)
+      : undefined,
+  };
+}
+
 export function compare(first, second) {
   const logs = [first, second];
   if (
@@ -87,25 +133,42 @@ if (
 ) {
   try {
     const files = process.argv.slice(2);
-    if (files.length !== 2) {
-      throw Error("用法 node scripts/compare-logs.mjs 黑方.json 白方.json");
+    if (files.length === 1) {
+      const r = compareAI(JSON.parse(readFileSync(files[0], "utf8")));
+      console.log(
+        "白棋记录",
+        r.decisions,
+        "手 · AICC 选点",
+        r.selected,
+        "/",
+        r.calls,
+        "次 · 上报用量",
+        r.reported,
+        "次 · 合计",
+        r.tokens ?? "—",
+        "Token",
+      );
+      console.table(r.rows);
+    } else if (files.length !== 2) {
+      throw Error("请传入一份人机对战记录，或同一局黑白双方各一份记录");
+    } else {
+      const result = compare(
+        ...files.map((file) => JSON.parse(readFileSync(file, "utf8"))),
+      );
+      console.log(
+        "已配对",
+        result.matched,
+        "手 · 单边或不匹配",
+        result.unmatched,
+        "手 · 切回 HTTP",
+        result.fallbacks,
+        "次",
+      );
+      console.log(
+        "各列为中位数 / P95（毫秒）。只统计双方能配对的落子，忽略缺失值。",
+      );
+      console.table(result.rows);
     }
-    const result = compare(
-      ...files.map((file) => JSON.parse(readFileSync(file, "utf8"))),
-    );
-    console.log(
-      "已配对",
-      result.matched,
-      "手 · 单边或不匹配",
-      result.unmatched,
-      "手 · 切回 HTTP",
-      result.fallbacks,
-      "次",
-    );
-    console.log(
-      "各列为中位数 / P95（毫秒）。只统计双方能配对的落子，忽略缺失值。",
-    );
-    console.table(result.rows);
   } catch (e) {
     console.error(e instanceof SyntaxError ? "文件不是有效的 JSON" : e.message);
     process.exitCode = 1;

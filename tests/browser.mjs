@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
-import { compare } from "../scripts/compare-logs.mjs";
+import { compare, compareAI } from "../scripts/compare-logs.mjs";
 const root = process.env.BUCKYOS_ROOT || "/opt/buckyos";
 const { chromium } = await import(
   root +
@@ -32,7 +32,9 @@ try {
       throw Error("server failed");
     }),
   ]);
-  const base = "http://127.0.0.1:" + String(port).trim();
+  const [base, installed] = String(port).trim().split(" ").map((p) =>
+    "http://127.0.0.1:" + p
+  );
   browser = await chromium.launch({
     headless: true,
     executablePath: root + "/tools/bin/chromium",
@@ -318,9 +320,117 @@ try {
       r.mode === "kernel" && r.source === "kevent+kmsg"
     ),
   );
+  await fallback.goto(base);
+  await fallback.click("#computer");
+  assert.match(await fallback.innerText("#aiInfo"), /不调用系统模型/);
+  await fallback.click("#action");
+  await fallback.locator("#cells button").nth(112).click();
+  await fallback.locator("#cells .white").waitFor();
+  assert.match(await fallback.innerText("#aiInfo"), /本地选点/);
   await fallback.close();
   await second.close();
   console.log("回退、通道切换、跨通道认输 ✓");
+  const ai = await browser.newPage({
+    viewport: { width: 1440, height: 900 },
+    reducedMotion: "reduce",
+    locale: "zh-CN",
+  });
+  ai.setDefaultTimeout(7000);
+  ai.on("pageerror", (e) => errors.push(e.message));
+  await ai.context().addCookies([{
+    name: "buckyos_session_token",
+    url: installed,
+    value: "test." +
+      Buffer.from(
+        JSON.stringify({
+          principal_kind: "user",
+          sub: "alice",
+          exp: Math.floor(Date.now() / 1000) + 600,
+        }),
+      ).toString("base64url") + ".test",
+  }]);
+  await ai.goto(installed);
+  await ai.locator("#did").waitFor();
+  await ai.click("#computer");
+  assert.equal(await ai.isVisible("#target"), false);
+  assert.match(await ai.innerText("#aiInfo"), /额度/);
+  await ai.screenshot({ path: "test-results/ai-start.png" });
+  await ai.click("#friend");
+  await ai.locator("#did").waitFor();
+  await ai.click("#computer");
+  await ai.click("#action");
+  await ai.locator("#status.live").waitFor();
+  assert.equal(await ai.innerText("#white b"), "系统 AI");
+  for (const [i, mode] of ["ws", "http", "kernel"].entries()) {
+    if (i) {
+      await ai.click("[data-mode=" + mode + "]");
+      await ai.locator("#status.live").waitFor();
+    }
+    await ai.locator("#cells button").nth([112, 0, 224][i]).click();
+    await ai.getByRole("heading", { name: "AI 思考中" }).waitFor();
+    assert.equal(await ai.locator("#cells button:enabled").count(), 0);
+    await ai.locator("#cells .white").nth(i).waitFor();
+    await ai.getByRole("heading", { name: "轮到你了" }).waitFor();
+    if (i === 0) {
+      await ai.click("#back");
+      await ai.getByRole("link", { name: /系统 AI.*继续对局/ }).click();
+      await ai.locator("#status.live").waitFor();
+      await ai.setViewportSize({ width: 390, height: 844 });
+    }
+    assert.match(
+      await ai.innerText("#aiInfo"),
+      i === 1 ? /额度已用尽，本地接管/ : /AICC 选点/,
+    );
+  }
+  await ai.screenshot({ path: "test-results/ai-mobile.png", fullPage: true });
+  await ai.click("#diagnostic");
+  const log = await exportLog(ai);
+  const decisions = log.events.filter((e) => e.trace?.ai).reverse();
+  const report = compareAI({ ...log, events: [...log.events, decisions[0]] });
+  assert.equal(report.decisions, 3);
+  assert.equal(report.calls, 3);
+  assert.equal(report.selected, 2);
+  assert.equal(report.reported, 2);
+  assert.equal(report.tokens, 256);
+  assert.equal(report.rows.length, 2);
+  writeFileSync("test-results/ai-simulated.json", JSON.stringify(log, null, 2));
+  assert.deepEqual(decisions.map((e) => e.source), [
+    "ws",
+    "http",
+    "kevent+kmsg",
+  ]);
+  assert.deepEqual(decisions.map((e) => e.trace.ai.source), [
+    "aicc",
+    "fallback",
+    "aicc",
+  ]);
+  assert.match(
+    await ai.innerText("#aiSummary"),
+    /2 \/ 3 次.*接管 1 手.*256 Token/,
+  );
+  assert.match(await ai.innerText("#timingNote"), /test-model.*输入 120/);
+  assert.doesNotMatch(
+    JSON.stringify(log),
+    /private|alice|session_token|choices|moves|did:/,
+  );
+  assert.ok(
+    await ai.locator("#telemetry").evaluate((d) =>
+      d.scrollWidth <= d.clientWidth
+    ),
+  );
+  await ai.screenshot({ path: "test-results/ai-diagnostics.png" });
+  await ai.click("#telemetry .close");
+  await ai.click("#action");
+  await ai.locator("button[value=resign]").click();
+  await ai.getByRole("heading", { name: "AI 获胜" }).waitFor();
+  assert.equal(
+    await ai.evaluate(() => document.documentElement.scrollWidth > innerWidth),
+    false,
+  );
+  await ai.close();
+  console.log(
+    "模拟 AICC 桌面与手机对战、三通道、找回、额度回退、Token 统计与脱敏导出 ✓",
+  );
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

@@ -7,6 +7,7 @@ import {
 } from "./sdk.ts";
 import {
   type Actor,
+  isComputer,
   join,
   Problem,
   type Room,
@@ -14,11 +15,13 @@ import {
   sameSecret,
 } from "./game.ts";
 import { Kernel } from "./kernel.ts";
+import type { Chat } from "./ai.ts";
 
 export interface Platform {
   owner: string;
   instance: string;
   zone: string;
+  chat: Chat;
   verify: (token: string) => Promise<boolean>;
   issue: (
     request: Record<string, unknown>,
@@ -98,6 +101,7 @@ export async function connect() {
     owner,
     instance,
     zone,
+    chat: (request) => buckyos.getAiccClient().helperLlmChat(request),
     verify: (token) =>
       buckyos.getServiceRpcClient("verify-hub").call("verify_token", {
         session_token: token,
@@ -219,7 +223,7 @@ export function callback(
   ) throw denied;
   const room = rooms.get(id);
   if (
-    !sameSecret(room.secret, callback_secret) ||
+    isComputer(room) || !sameSecret(room.secret, callback_secret) ||
     (room.share && room.share !== invite)
   ) throw denied;
   if (operation === "inspect") {

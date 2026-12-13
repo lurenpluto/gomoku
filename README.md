@@ -1,8 +1,35 @@
 # 松间五子棋
 
-第一版用一局双人对弈验证 BuckyOS 第三方应用的邀请、身份、状态同步和恢复能力。房主的 OOD 运行一个脚本服务，双方使用它提供的页面。好友只需浏览器。房主执黑，受邀者执白，15 × 15 自由规则，长连也算胜。每局从创建起有效 24 小时。
+房主的 OOD 上运行五子棋服务，玩家可以邀请好友或与 BuckyOS 系统 AI 对战。房主执黑，好友或 AI 执白，15 × 15 自由规则，长连也算胜。每局从创建起有效 24 小时。
 
 ![对局界面](test-results/game.png)
+
+## 0.2.0 人机对战
+
+安装账号在首页选择「人机对战」并点「开始人机对战」。若已有可继续的棋局，先点「新建对局」。从开局到首次落黑棋之前不会调用模型。人机对局不生成分享链接，无需第二个 Zone，也不会唤醒个人 Jarvis。局域网开发版提供本地棋手，无需真实 AI 资源。
+
+安装版调用 `buckyos.getAiccClient().helperLlmChat`，由系统为 `llm.chat` 选择支持 JSON Schema 的模型，禁用联网搜索。调用使用 AppService 会话，可能消耗安装账号的 AI 额度。模型会收到规则、棋谱和候选点，具体模型服务可能在 Zone 之外。不要在未确认模型配置时用真实对局做压力测试。
+
+- 黑棋落子先写入棋局并通知玩家，AI 异步选点。检查直接制胜和必须防守的空位后，普通回合给模型最多 8 个候选点，限制输出 192 Token。每轮至多发起一次 SDK 调用，幂等键由房间和版本生成。
+- 服务端只接受候选范围内的整数落点，再读取当前版本、轮次、空位和终局状态。15 秒内未得到合法选择时由本地棋手完成该手，下一手仍可调用模型。超时和认输后会忽略迟到的结果，已经发出的请求仍可能计费。
+- 离开后可从「我的对局」继续。服务重启时若黑棋已写入且白棋未落，第一次回局由本地规则补走，避免重复请求模型。数据库沿用 SQLite v1，白方标识保存在原有席位中，只有服务端可以执这个白方。
+
+### 如何判断系统 AI 是否真的下了棋
+
+点开「通信记录」，选中白棋记录。只有 `trace.ai.source = aicc` 代表模型返回了合法选点。模型耗时 `callMs` 与服务端写入、通知耗时分别统计。
+
+| 白棋来源 | 含义 |
+|---|---|
+| `aicc` | 模型选择通过校验，记录可用的模型名与输入、输出、总 Token |
+| `tactic` | 本地规则直接取胜或防守，未调用模型 |
+| `fallback` | 本地接管。查看 `reason`，如 `no_candidate_model`、`quota_exhausted`、`timeout`、`invalid_move` 或 `interrupted` |
+| `local` | 开发版的本地棋手，未调用模型 |
+
+本机导出一份 JSON 即可分析人机对战。脚本按棋局版本去重，按来源、模型和错误码列出调用时长和 Token 的中位数及 P95。未上报的用量留空。统计只覆盖浏览器观察到的白棋落子，额度扣减以系统用量记录为准。
+
+```bash
+node scripts/compare-logs.mjs ai.json
+```
 
 ## 继续对局
 
@@ -105,9 +132,11 @@ node scripts/compare-logs.mjs black.json white.json
 |---|---|
 | `./gomoku check` | 用系统 SDK 类型执行 Deno check 和 lint |
 | `node --test tests/deploy-ood.test.mjs` | 用模拟 CLI 和临时文件验证部署、身份、版本、权限和状态检查 |
-| `./gomoku test` | 规则、并发入座、恢复、HTTP、WebSocket、模拟平台回调和权限拒绝 |
+| `./gomoku test` | 规则、并发入座、恢复、HTTP、WebSocket、模拟平台回调和权限拒绝，以及 AI 选点、去重、迟到回包、超时和完整对弈 |
 | `./gomoku live` | 本机 `127.0.0.1:3180/kapi` 真实 kevent + kmsg 完整一局，另测丢弃 kevent 后补读 |
 | `./gomoku browser` | 用 ext-core 的 Chromium 和 Playwright 启动独立桌面、手机视口，三种方式对战、标题防误触、双方回局、刷新、终局移除、模拟建连失败、混合通道和认输。实际下载并比对两份日志，检查记录恢复、脱敏、逐手配对和清空 |
-| `./gomoku pack` | PIKG doctor、build、pack、info，再从构建出的 `script.tar.gz` 解包启动正式入口，以真实 SDK 和模拟系统 RPC 验证登录重试、资源分享与双人落子 |
+| `./gomoku pack` | PIKG doctor、build、pack、info，再从构建出的 `script.tar.gz` 解包启动正式入口，以真实 SDK 和模拟系统 RPC 验证登录重试、资源分享、双人落子、AICC 请求和额度拒绝 |
+
+`./gomoku browser` 还会验证开发版本地棋手，以及安装版模拟 AICC 选点、三种通道接收白棋、模型拒绝后的接管和诊断统计。示例日志保存在 `test-results/ai-simulated.json`，其中的模型时延和用量均为测试数据。
 
 测试记录、已发现的差异和双 Zone 验收步骤见 [平台验证记录](PLATFORM.md)。

@@ -9,11 +9,12 @@ if [ ! -f app/sdk/node.mjs ] || [ ! -f .local/types/node.d.ts ] || [ ! -f app/sd
 case "${1:-dev}" in
   dev) umask 077; exec "$deno" run --allow-env --allow-net="127.0.0.1:3180,${GOMOKU_HOST:-127.0.0.1}:${GOMOKU_PORT:-8777}" --allow-read=app,.local --allow-write=.local dev.ts ;;
   check)
-    "$deno" check --unstable-sloppy-imports app/main.ts dev.ts tests/*_test.ts
+    "$deno" check --unstable-sloppy-imports app/main.ts dev.ts tests/*_test.ts tests/serve.ts
     "$deno" lint app/*.ts app/web/*.js scripts tests dev.ts prepare.mjs ;;
   test|live)
-    suite=$1; if [ "$1" = test ]; then suite=game; fi
-    exec "$deno" test --unstable-sloppy-imports --allow-env --allow-read=app,/tmp --allow-write=/tmp --allow-net=127.0.0.1 "tests/${suite}_test.ts" ;;
+    suite=(tests/live_test.ts)
+    if [ "$1" = test ]; then suite=(tests/game_test.ts tests/ai_test.ts); fi
+    exec "$deno" test --unstable-sloppy-imports --allow-env --allow-read=app,/tmp --allow-write=/tmp --allow-net=127.0.0.1 "${suite[@]}" ;;
   browser)
     exec node tests/browser.mjs ;;
   pack)

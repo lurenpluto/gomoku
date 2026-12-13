@@ -1,7 +1,9 @@
 import {
   type Actor,
   type Command,
+  computer,
   create,
+  isComputer,
   join,
   play,
   Problem,
@@ -12,6 +14,7 @@ import {
   view,
 } from "./game.ts";
 import { actor, callback, invite, type Platform } from "./platform.ts";
+import { decide, type Decision } from "./ai.ts";
 import type { Notifications } from "./kernel.ts";
 import build from "./sdk/gomoku-build.json" with { type: "json" };
 
@@ -36,11 +39,11 @@ type ResumeWindow = {
 };
 type Check = { id: string; start: number; window?: ResumeWindow };
 type Verification = { authMs: number; resumeWindow?: ResumeWindow };
-type MoveTrace = Verification & {
+type MoveTrace = (Verification | { ai: Decision }) & {
   traceId: string;
   revision: number;
   side: "black" | "white";
-  transport: "http" | "ws";
+  transport: "http" | "ws" | "ai";
   action: Command["type"];
   receivedAt: string;
   commitMs: number;
@@ -108,6 +111,7 @@ export function makeApp(options: Options) {
   const tickets = new Map<string, Player & { until: number }>();
   const sockets = new Map<WebSocket, Player>();
   const latest = new Map<string, { trace: MoveTrace; committed: number }>();
+  const thinking = new Map<string, AbortController>();
   const checks = new Set<Check>();
   const purge = setInterval(() => {
     for (const [id, move] of latest) {
@@ -178,7 +182,8 @@ export function makeApp(options: Options) {
           source: "ws",
           error,
           initial: initial || undefined,
-          ...(!error && !initial && diagnostics(room, true)),
+          ...(!error && (!initial || isComputer(room)) &&
+            diagnostics(room, !initial)),
         }),
       );
     }
@@ -201,12 +206,47 @@ export function makeApp(options: Options) {
       });
     }
   }
+  async function respond(room: Room, recover = false) {
+    const { id, revision } = room;
+    if (
+      !isComputer(room) || room.winner || room.moves.length % 2 !== 1 ||
+      thinking.has(id)
+    ) return;
+    const controller = new AbortController();
+    thinking.set(id, controller);
+    try {
+      const { point, ai } = await decide(
+        room,
+        recover ? undefined : platform?.chat,
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      if (recover && ai.source === "local") {
+        ai.source = "fallback";
+        ai.reason = "interrupted";
+      }
+      command(
+        id,
+        computer,
+        { type: "move", point, revision },
+        "ai",
+        { ai },
+        performance.now(),
+      );
+    } catch (e) {
+      if (!(e instanceof Problem && [404, 409, 410].includes(e.status))) {
+        console.warn("AI 落子失败", e instanceof Error ? e.name : "unknown");
+      }
+    } finally {
+      thinking.delete(id);
+    }
+  }
   function command(
     id: string,
     identity: Actor,
     input: Command,
     transport: MoveTrace["transport"],
-    verification: Verification,
+    verification: Verification | { ai: Decision },
     start: number,
   ) {
     const commitStart = performance.now();
@@ -230,6 +270,8 @@ export function makeApp(options: Options) {
     };
     latest.set(id, { committed, trace });
     changed(room);
+    if (room.winner) thinking.get(id)?.abort();
+    else if (identity !== computer) void respond(room);
     return room;
   }
 
@@ -357,11 +399,19 @@ export function makeApp(options: Options) {
     }
     if (!match && post) {
       if (!identity.owner) throw new Problem(403, "只有安装账号可以创建对局");
-      const { did = "" } = await body(req);
+      const { did = "", opponent = "friend" } = await body(req);
       if (typeof did !== "string") throw new Problem(400, "无效的 DID");
+      if (opponent !== "friend" && opponent !== "ai") {
+        throw new Problem(400, "无效的对手");
+      }
       let room = create(identity.id);
-      if (platform) room = await invite(platform, rooms, room, did.trim());
-      else {
+      if (opponent === "ai") {
+        if (did) throw new Problem(400, "AI 对局不接受好友 DID");
+        join(room, computer.id);
+        rooms.put(room);
+      } else if (platform) {
+        room = await invite(platform, rooms, room, did.trim());
+      } else {
         if (did) throw new Problem(400, "本地试弈不支持 DID");
         room.invitation = `/room/${room.id}#invite=${room.secret}`;
         rooms.put(room);
@@ -372,7 +422,7 @@ export function makeApp(options: Options) {
     if (post && action === "join" && !platform) {
       const { secret } = await body(req);
       const room = rooms.get(id);
-      if (!sameSecret(room.secret, secret)) {
+      if (isComputer(room) || !sameSecret(room.secret, secret)) {
         throw new Problem(403, "邀请链接无效");
       }
       if (join(room, identity.id)) {
@@ -381,7 +431,9 @@ export function makeApp(options: Options) {
       }
       return reply({ state: view(room, identity), source: "join" });
     }
-    seat(rooms.get(id), identity);
+    const authorized = rooms.get(id);
+    seat(authorized, identity);
+    if (get || action === "ticket") void respond(authorized, true);
     if (post && action === "ticket") {
       const ticket = "gomoku." + crypto.randomUUID();
       tickets.set(ticket, {
@@ -452,7 +504,9 @@ export function makeApp(options: Options) {
         state: view(room, identity),
         source,
         poll: { ...verification, waitMs },
-        ...(advanced && diagnostics(room, wakeRevision === room.revision)),
+        ...((advanced ||
+          (isComputer(room) && !url.searchParams.has("after"))) &&
+          diagnostics(room, wakeRevision === room.revision)),
       });
     }
     throw new Problem(405, "请求方式错误");
@@ -472,6 +526,7 @@ export function makeApp(options: Options) {
     },
     async close() {
       clearInterval(purge);
+      for (const controller of thinking.values()) controller.abort();
       for (const socket of sockets.keys()) socket.close(1001);
       for (const list of waiters.values()) {
         for (const waiter of list) waiter.finish("abort");

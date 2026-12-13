@@ -92,13 +92,66 @@ const line = (item) => {
     item.text;
 };
 const duration = (n) => Number.isFinite(n) ? String(n) : "—";
+export function aiLabel(ai) {
+  const time = Number.isFinite(ai.callMs)
+    ? " · " + Math.round(ai.callMs) + " ms"
+    : "";
+  if (ai.source === "aicc") return "AICC 选点" + time;
+  if (ai.source === "tactic") {
+    return ai.reason === "win" ? "规则制胜" : "规则防守";
+  }
+  if (ai.source === "local") return "本地选点";
+  const why = {
+    timeout: "调用超时",
+    interrupted: "服务中断",
+    invalid_json: "响应格式错误",
+    invalid_move: "无效落点",
+    running: "模型未完成",
+    no_provider_available: "无可用服务",
+    no_candidate_model: "无匹配模型",
+    unsupported_operation: "模型不支持该请求",
+    schema_validation_failed: "模型响应校验失败",
+    NoPermission: "应用缺少权限",
+    attribution_unavailable: "无法确认计费账号",
+    transport: "连接 AICC 失败",
+    quota_exhausted: "额度已用尽",
+    credit_insufficient: "余额不足",
+    budget_exceeded: "超出预算",
+    resource_not_permitted: "模型未授权",
+    policy_denied: "策略拒绝",
+  }[ai.reason] || "调用失败";
+  return why + "，本地接管" + time;
+}
+
+function summarizeAI() {
+  const samples = events.filter((e) => e.trace?.ai).map((e) => e.trace.ai);
+  $("aiSummary").hidden = !samples.length;
+  if (!samples.length) return;
+  const calls = samples.filter((a) => Number.isFinite(a.callMs));
+  const reported = calls.filter((a) => Number.isFinite(a.totalTokens));
+  const tokens = reported.reduce((sum, a) => sum + a.totalTokens, 0);
+  const count = (source) => samples.filter((a) => a.source === source).length;
+  const notes = [
+    "AICC 选点 " + count("aicc") + " / " + calls.length + " 次",
+    "规则 " + count("tactic") + " 手",
+    "接管 " + count("fallback") + " 手",
+  ];
+  if (count("local")) notes.push("本地 " + count("local") + " 手");
+  if (calls.length) {
+    notes.push(
+      "已上报 " + (reported.length ? tokens : "—") + " Token（" +
+        reported.length + " 次）",
+    );
+  }
+  $("aiSummary").textContent = notes.join(" · ");
+}
 function inspect(item, button) {
   selected?.removeAttribute("aria-current");
   selected = button;
   button.setAttribute("aria-current", "true");
   const { trace, poll } = item;
   const by = trace.side === "black" ? "黑" : "白";
-  const via = trace.transport === "ws" ? "WebSocket" : "HTTP";
+  const via = trace.ai ? "AI" : trace.transport === "ws" ? "WebSocket" : "HTTP";
   $("turnTrace").textContent = "v" + trace.revision + " · " + by + "方" +
     (trace.action === "resign" ? "认输" : "落子") + " · " + via + " 提交";
   $("ackMs").textContent = duration(item.ackMs);
@@ -106,6 +159,18 @@ function inspect(item, button) {
   $("commitMs").textContent = duration(trace.commitMs);
   $("notifyMs").textContent = duration(item.notifyMs);
   const notes = ["服务端提交共 " + trace.serverMs + " ms"];
+  if (trace.ai) {
+    const ai = trace.ai;
+    notes.unshift(aiLabel(ai));
+    if (ai.model) notes.push(ai.model);
+    if (ai.source === "fallback") notes.push(ai.reason);
+    if (Number.isFinite(ai.callMs)) {
+      notes.push(
+        "Token 输入 " + duration(ai.inputTokens) + " / 输出 " +
+          duration(ai.outputTokens) + " / 合计 " + duration(ai.totalTokens),
+      );
+    }
+  }
   if (poll) notes.push("接收请求鉴权 " + poll.authMs + " ms");
   if (item.sinceCommitMs !== undefined) {
     notes.push("快照距提交 " + item.sinceCommitMs + " ms");
@@ -139,16 +204,21 @@ export function record(text, fields) {
   events.unshift(item);
   if (events.length > limit) events.pop();
   addRow(item);
+  if ($("telemetry").open) summarizeAI();
   if (key && timer === undefined) timer = setTimeout(save, 0);
 }
 
-$("diagnostic").onclick = () => $("telemetry").showModal();
+$("diagnostic").onclick = () => {
+  summarizeAI();
+  $("telemetry").showModal();
+};
 $("clearLog").onclick = () => {
   if (!confirm("清空此浏览器中的本局通信记录？棋局会保留。")) return;
   events.length = 0;
   selected = undefined;
   $("events").replaceChildren();
   $("timings").hidden = true;
+  summarizeAI();
   save();
 };
 

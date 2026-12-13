@@ -544,6 +544,7 @@ select {
 #back:hover {
   color: var(--gold);
 }
+#opponents,
 #channels {
   display: grid;
   grid-template-columns: 1fr 1.32fr 1.14fr;
@@ -553,6 +554,28 @@ select {
   margin-top: 13px;
   padding: 4px;
 }
+#opponents {
+  grid-template-columns: 1fr 1fr;
+  margin: 17px 0 0;
+}
+#opponents svg {
+  width: 16px;
+  height: 16px;
+}
+#aiInfo {
+  color: #c0d4c8;
+  line-height: 1.7;
+  margin: -4px 0 14px;
+  font-size: 13px;
+  text-wrap: pretty;
+}
+#aiInfo.warning {
+  color: #ffc39e;
+}
+#aiSummary {
+  color: var(--gold);
+}
+#opponents button,
 #channels button {
   height: 34px;
   color: var(--muted);
@@ -560,9 +583,11 @@ select {
   font-size: 13px;
   font-weight: 500;
 }
+#opponents button:hover,
 #channels button:hover {
   color: white;
 }
+#opponents [aria-pressed=true],
 #channels [aria-pressed=true] {
   color: #f3d29c;
   background: #37504a;
