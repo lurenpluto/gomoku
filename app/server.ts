@@ -11,10 +11,9 @@ import {
   Rooms,
   sameSecret,
   seat,
-  view,
 } from "./game.ts";
 import { actor, callback, invite, type Platform } from "./platform.ts";
-import { decide, type Decision } from "./ai.ts";
+import { decide, type Decision, shortlist } from "./ai.ts";
 import type { Notifications } from "./kernel.ts";
 import build from "./sdk/gomoku-build.json" with { type: "json" };
 
@@ -55,6 +54,7 @@ const files: Record<string, string> = {
   "index.html": "text/html;charset=utf-8",
   "game.js": "text/javascript;charset=utf-8",
   "diagnostics.js": "text/javascript;charset=utf-8",
+  "turns.js": "text/javascript;charset=utf-8",
   "game.css": "text/css;charset=utf-8",
   "icon.svg": "image/svg+xml",
   "landscape.svg": "image/svg+xml",
@@ -111,6 +111,7 @@ export function makeApp(options: Options) {
   const tickets = new Map<string, Player & { until: number }>();
   const sockets = new Map<WebSocket, Player>();
   const latest = new Map<string, { trace: MoveTrace; committed: number }>();
+  let closed = false;
   const thinking = new Map<string, AbortController>();
   const checks = new Set<Check>();
   const purge = setInterval(() => {
@@ -178,7 +179,7 @@ export function makeApp(options: Options) {
     if (socket.readyState === WebSocket.OPEN) {
       socket.send(
         JSON.stringify({
-          state: view(room, player.identity),
+          state: rooms.state(room, player.identity),
           source: "ws",
           error,
           initial: initial || undefined,
@@ -206,7 +207,7 @@ export function makeApp(options: Options) {
       });
     }
   }
-  async function respond(room: Room, recover = false) {
+  async function respond(room: Room, recover = false, waitMs = 15000) {
     const { id, revision } = room;
     if (
       !isComputer(room) || room.winner || room.moves.length % 2 !== 1 ||
@@ -219,6 +220,10 @@ export function makeApp(options: Options) {
         room,
         recover ? undefined : platform?.chat,
         controller.signal,
+        waitMs,
+        (answer) => {
+          if (!closed) rooms.late(id, room.moves.length + 1, answer);
+        },
       );
       if (controller.signal.aborted) return;
       if (recover && ai.source === "local") {
@@ -254,8 +259,20 @@ export function makeApp(options: Options) {
     if (identity.expires && identity.expires <= Date.now()) {
       throw new Problem(401, "请刷新登录");
     }
+    const waitMs =
+      isComputer(room) && identity !== computer && input?.type === "move"
+        ? input.aiWaitMs ?? 15000
+        : undefined;
+    if (waitMs !== undefined && ![15000, 30000, 45000].includes(waitMs)) {
+      throw new Problem(400, "无效的 AI 等待上限");
+    }
     play(room, identity, input);
-    rooms.put(room);
+    rooms.put(
+      room,
+      performance.timeOrigin + start,
+      "ai" in verification ? verification.ai : undefined,
+      waitMs,
+    );
     const committed = performance.now();
     const trace: MoveTrace = {
       traceId: crypto.randomUUID(),
@@ -271,7 +288,7 @@ export function makeApp(options: Options) {
     latest.set(id, { committed, trace });
     changed(room);
     if (room.winner) thinking.get(id)?.abort();
-    else if (identity !== computer) void respond(room);
+    else if (identity !== computer) void respond(room, false, waitMs);
     return room;
   }
 
@@ -380,9 +397,10 @@ export function makeApp(options: Options) {
       return reply(result);
     }
     const match =
-      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play))?$/.exec(
-        path,
-      );
+      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis))?$/
+        .exec(
+          path,
+        );
     const id = match?.[1] ?? "";
     const action = match?.[2];
     if (get && action === "socket") return socketFor(req, id);
@@ -416,7 +434,10 @@ export function makeApp(options: Options) {
         room.invitation = `/room/${room.id}#invite=${room.secret}`;
         rooms.put(room);
       }
-      return reply({ state: view(room, identity), source: "create" }, 201);
+      return reply(
+        { state: rooms.state(room, identity), source: "create" },
+        201,
+      );
     }
     if (!match) throw new Problem(405, "请求方式错误");
     if (post && action === "join" && !platform) {
@@ -429,10 +450,25 @@ export function makeApp(options: Options) {
         rooms.put(room);
         changed(room);
       }
-      return reply({ state: view(room, identity), source: "join" });
+      return reply({ state: rooms.state(room, identity), source: "join" });
     }
     const authorized = rooms.get(id);
     seat(authorized, identity);
+    if (get && action === "analysis") {
+      if (!isComputer(authorized) || !identity.owner) {
+        throw new Problem(403, "仅对自己的 AI 棋局开放");
+      }
+      const turns = rooms.analysis(authorized).map((entry) => ({
+        ...entry,
+        choices: shortlist(authorized.moves.slice(0, entry.ply - 1)).choices,
+      }));
+      const current = thinking.has(id) && !authorized.winner
+        ? shortlist(authorized.moves)
+        : undefined;
+      return reply({
+        analysis: { revision: authorized.revision, turns, current },
+      });
+    }
     if (get || action === "ticket") void respond(authorized, true);
     if (post && action === "ticket") {
       const ticket = "gomoku." + crypto.randomUUID();
@@ -454,7 +490,7 @@ export function makeApp(options: Options) {
         start,
       );
       return reply({
-        state: view(room, identity),
+        state: rooms.state(room, identity),
         source: "submit",
         trace: latest.get(id)?.trace,
       });
@@ -501,7 +537,7 @@ export function makeApp(options: Options) {
       const advanced = url.searchParams.has("after") &&
         url.searchParams.get("after") !== String(room.revision);
       return reply({
-        state: view(room, identity),
+        state: rooms.state(room, identity),
         source,
         poll: { ...verification, waitMs },
         ...((advanced ||
@@ -525,6 +561,7 @@ export function makeApp(options: Options) {
       }
     },
     async close() {
+      closed = true;
       clearInterval(purge);
       for (const controller of thinking.values()) controller.abort();
       for (const socket of sockets.keys()) socket.close(1001);

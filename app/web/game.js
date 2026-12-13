@@ -5,6 +5,7 @@ import {
   preference,
   record,
 } from "./diagnostics.js";
+import { coord, refreshAnalysis, syncTurns } from "./turns.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (parent, tag, cls = "") => {
@@ -13,8 +14,7 @@ const el = (parent, tag, cls = "") => {
   parent.append(node);
   return node;
 };
-const coord = (p) =>
-  String.fromCharCode(65 + p % 15) + (1 + Math.floor(p / 15));
+
 const cells = [];
 for (let i = 0; i < 15; i++) {
   const pos = i * 100 / 14 + "%";
@@ -112,6 +112,7 @@ function logFailure(label, error, duration) {
 function status(text, kind = "") {
   $("status").textContent = text;
   $("status").className = kind;
+  $("diagnostic").classList.toggle("warning", kind === "warning");
 }
 function ring() {
   if (!sound || !audio || audio.state !== "running") return;
@@ -147,8 +148,15 @@ $("rules").onclick = () => $("help").showModal();
 for (const b of document.querySelectorAll(".close")) {
   b.onclick = () => b.closest("dialog").close();
 }
-$("export").onclick = () =>
+$("export").onclick = async () => {
+  await refreshAnalysis();
   downloadLog(zone ? "BuckyOS" : "local", state?.revision, mode, appVersion);
+};
+const savedWait = preference("aiWait");
+if (["15000", "30000", "45000"].includes(savedWait)) {
+  $("aiWait").value = savedWait;
+}
+$("aiWait").onchange = () => preference("aiWait", $("aiWait").value);
 $("audience").onchange = () => $("did").hidden = $("audience").value === "open";
 
 async function refresh() {
@@ -182,7 +190,9 @@ async function api(path, data, signal, retry = true) {
   }
   const result = await res.json().catch(() => ({}));
   if (
-    !res.ok || !(result.state || result.ticket || Array.isArray(result.rooms))
+    !res.ok ||
+    !(result.state || result.ticket || result.analysis ||
+      Array.isArray(result.rooms))
   ) {
     const err = new Error(result.error || `服务响应异常 (${res.status})`);
     err.status = res.status;
@@ -200,6 +210,7 @@ function button(name, label, symbol, disabled = false) {
   $("action").classList.toggle("quiet", name === "resign" || name === "new");
 }
 function showGames({ rooms, canCreate }) {
+  $("waitSetting").hidden = !zone || !canCreate;
   if (!rooms.length && canCreate) return render();
   $("seats").hidden = true;
   $("action").hidden = true;
@@ -248,6 +259,7 @@ $("friend").onclick = () => selectOpponent(false);
 $("computer").onclick = () => selectOpponent(true);
 function render(pop = false) {
   const ai = state ? state.ai : versusAI;
+  $("waitSetting").hidden = !zone || state && !ai;
   $("games").hidden = true;
   $("seats").hidden = false;
   $("opponents").hidden = !!state || !!pathId;
@@ -265,7 +277,10 @@ function render(pop = false) {
         ? "棋谱会交给系统配置的模型选点，可能消耗安装账号的 AI 额度。超时或出错时由本地棋手接管该手。"
         : "开发版由本地棋手选点，不调用系统模型。"
       : state.turn === "white"
-      ? zone ? "正在选择白棋落点，最多等待 15 秒" : "本地棋手正在选点"
+      ? zone
+        ? "正在选择白棋落点，最多等待 " + ((state.aiWaitMs ?? 15000) / 1000) +
+          " 秒"
+        : "本地棋手正在选点"
       : lastAI
       ? "上一手白棋 · " + aiLabel(lastAI)
       : zone
@@ -382,6 +397,7 @@ function accept(
     pending = null;
   }
   state = next;
+  syncTurns(next, () => api(apiBase() + "/analysis"));
   if (moved) ring();
   if (fresh || error || settled) {
     const text = ({
@@ -408,6 +424,7 @@ function accept(
         submittedAt,
         ackMs,
         trace,
+        turnMs: trace?.action === "move" ? next.clock.times.at(-1) : undefined,
         poll,
         notifyMs,
         sinceCommitMs,
@@ -552,6 +569,9 @@ async function submit(type, point) {
   if (!state || !connected || pending || state.winner) return;
   if (type === "move" && state.turn !== state.me) return;
   const command = { type, point, revision: state.revision };
+  if (state.ai && zone && type === "move") {
+    command.aiWaitMs = Number($("aiWait").value);
+  }
   const serial = epoch;
   pending = {
     revision: state.revision,

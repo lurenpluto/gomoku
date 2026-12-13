@@ -124,7 +124,7 @@ Deno.test("AI 处理非法回复、额度拒绝、超时和缺少用量，不暴
   }
 });
 
-function installed(chat: Chat) {
+function installed(chat: Chat, onVerify?: () => void) {
   const { rooms, kernel } = development();
   const server = serve({
     rooms,
@@ -134,7 +134,10 @@ function installed(chat: Chat) {
       instance: "game@alice",
       zone: "test.invalid",
       chat,
-      verify: () => Promise.resolve(true),
+      verify: () => {
+        onVerify?.();
+        return Promise.resolve(true);
+      },
       issue: () => {
         throw Error("AI 不应签发邀请");
       },
@@ -200,6 +203,52 @@ Deno.test("仅安装账号可以开 AI 局，HTTP 并发恢复只请求一次，
   }
 });
 
+Deno.test("仅房主可看 AI 详情，模型名保留推理档位，私有状态不进入记录", async () => {
+  const { owner, guest, close } = installed((q) => {
+    const part = q.messages[0].content[0];
+    if (part.type !== "text") throw Error();
+    const { choices } = JSON.parse(part.text.split("\n").at(-1)!);
+    const response = answer(
+      JSON.stringify({ point: choices[1], intent: "防守" }),
+    );
+    response.route_trace!.final_model =
+      "test-model:reasoning-medium@private-instance";
+    response.usage!.reasoning_tokens = 7;
+    response.message!.content.push({
+      type: "thinking",
+      text: "private",
+      provider_metadata: { encrypted_content: "secret" },
+    });
+    return Promise.resolve(response);
+  });
+  try {
+    const { state } = await owner("", { opponent: "ai" });
+    const path = "/" + state.id;
+    await guest(path + "/analysis", undefined, 403);
+    const move = { type: "move", point: 112, revision: 1 };
+    await owner(path + "/play", { ...move, aiWaitMs: 0 }, 400);
+    const posted = await owner(path + "/play", { ...move, aiWaitMs: 30000 });
+    assert.equal(posted.state.aiWaitMs, 30000);
+    const result = await owner(path + "?after=2");
+    const { analysis } = await owner(path + "/analysis");
+    assert.equal(analysis.turns.length, 1);
+    const { ai, ply, choices } = analysis.turns[0];
+    assert.equal(ply, 2);
+    assert.equal(ai.model, "test-model:reasoning-medium");
+    assert.equal(ai.intent, "防守");
+    assert.equal(ai.reasoningTokens, 7);
+    assert.equal(ai.totalTokens, 49);
+    assert.equal(result.state.moves[1], choices[1]);
+    assert.doesNotMatch(
+      JSON.stringify(analysis),
+      /secret|private|thinking|credential|session_token|task_id/,
+    );
+    assert.doesNotMatch(JSON.stringify(result.trace), /point|choices/);
+  } finally {
+    await close();
+  }
+});
+
 Deno.test("AI 已提交黑棋后服务重开，恢复白方不重复计费", async () => {
   let calls = 0;
   const { owner, rooms, close } = installed(() => {
@@ -223,13 +272,19 @@ Deno.test("AI 已提交黑棋后服务重开，恢复白方不重复计费", asy
 
 Deno.test("模拟 AICC 完整对弈，白棋通过同一规则提交并长轮询通知", async () => {
   let calls = 0;
+  let release: (() => void) | undefined;
   const { owner, close } = installed(async (q) => {
     calls++;
     const part = q.messages[0].content[0];
     if (part.type !== "text") throw Error();
     const { choices } = JSON.parse(part.text.split("\n").at(-1)!);
-    await delay(12);
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
     return answer(JSON.stringify({ point: choices[0] }));
+  }, () => {
+    if (release) setTimeout(release, 0);
+    release = undefined;
   });
   try {
     let { state } = await owner("", { opponent: "ai" });
@@ -251,7 +306,7 @@ Deno.test("模拟 AICC 完整对弈，白棋通过同一规则提交并长轮询
       assert.equal(white.state.revision, state.revision + 1);
       if (white.trace.ai.source === "aicc") {
         assert.equal(white.trace.ai.totalTokens, 49);
-        if (!accepted) assert.equal(white.source, "http");
+        assert.equal(white.source, "http");
         accepted++;
       } else assert.equal(white.trace.ai.source, "tactic");
       state = white.state;

@@ -34,7 +34,9 @@ export function compareAI(log) {
     }
   }
   if (!moves.size) throw Error("记录中没有可统计的 AI 落子");
-  const samples = [...moves.values()];
+  const samples = [...moves.values()].map((ai) =>
+    ai.late ? { ...ai, ...ai.late, source: ai.source, reason: ai.reason } : ai
+  );
   const calls = samples.filter((a) => Number.isFinite(a.callMs));
   const reported = calls.filter((a) => Number.isFinite(a.totalTokens));
   const groups = new Map();
@@ -52,6 +54,8 @@ export function compareAI(log) {
     "调用中位数 / P95 (ms)": stats(group.map((a) => a.callMs)),
     "输入 Token 中位数 / P95": stats(group.map((a) => a.inputTokens)),
     "输出 Token 中位数 / P95": stats(group.map((a) => a.outputTokens)),
+    "其中推理中位数 / P95": stats(group.map((a) => a.reasoningTokens)),
+    "含迟到回复": group.filter((a) => a.late).length,
   }));
   return {
     rows,

@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { timingSafeEqual } from "node:crypto";
+import type { Choice, Decision } from "./ai.ts";
 
 export class Problem extends Error {
   constructor(public status: number, message: string) {
@@ -138,6 +139,7 @@ export type Command = {
   type: "move" | "resign";
   revision: number;
   point?: number;
+  aiWaitMs?: number;
 };
 export function play(room: Room, player: Actor, input: Command) {
   const me = seat(room, player);
@@ -167,6 +169,7 @@ export function play(room: Room, player: Actor, input: Command) {
 
 export class Rooms {
   private db: DatabaseSync;
+  private turns: DatabaseSync;
   constructor(path: string, private instance: string) {
     this.db = new DatabaseSync(path);
     const version = this.db.prepare("PRAGMA user_version").get()!.user_version;
@@ -176,6 +179,18 @@ export class Rooms {
           data TEXT NOT NULL, PRIMARY KEY(instance,id));
         PRAGMA user_version=1; COMMIT;`);
     } else if (version !== 1) throw Error("不支持的棋局数据版本");
+    this.turns = new DatabaseSync(
+      path === ":memory:" ? path : path + ".turns.sqlite",
+    );
+    const clockVersion =
+      this.turns.prepare("PRAGMA user_version").get()!.user_version;
+    if (clockVersion === 0) {
+      this.turns.exec(`BEGIN;
+        CREATE TABLE history (instance TEXT NOT NULL, id TEXT NOT NULL, expires INTEGER NOT NULL,
+          ply INTEGER NOT NULL, arrived INTEGER NOT NULL, started INTEGER NOT NULL,
+          wait_ms INTEGER, decision TEXT, late TEXT, PRIMARY KEY(instance,id,ply));
+        PRAGMA user_version=1; COMMIT;`);
+    } else if (clockVersion !== 1) throw Error("不支持的用时记录版本");
     this.purge();
   }
   get(id: string): Room {
@@ -211,17 +226,84 @@ export class Rooms {
     }
     return games.sort((a, b) => Number(a.waiting) - Number(b.waiting));
   }
-  put(room: Room) {
+  put(room: Room, arrived = Date.now(), decision?: Decision, waitMs?: number) {
     this.db.prepare("INSERT OR REPLACE INTO rooms VALUES(?,?,?,?)")
       .run(this.instance, room.id, room.expires, JSON.stringify(room));
+    if (!room.guest || room.resigned) return;
+    try {
+      this.turns.prepare(`INSERT INTO history
+          (instance,id,expires,ply,arrived,started,wait_ms,decision) VALUES(?,?,?,?,?,?,?,?)
+          ON CONFLICT(instance,id,ply) DO NOTHING`).run(
+        this.instance,
+        room.id,
+        room.expires,
+        room.moves.length,
+        Math.round(arrived),
+        Date.now(),
+        waitMs ?? null,
+        decision ? JSON.stringify(decision) : null,
+      );
+    } catch {
+      console.warn("本手用时未保存");
+    }
+  }
+  state(room: Room, player: Actor) {
+    const snapshot = view(room, player);
+    const times = Array<number | null>(room.moves.length).fill(null);
+    let previous: number | undefined,
+      since: number | undefined,
+      waitMs: number | undefined;
+    for (
+      const row of this.turns.prepare(
+        "SELECT ply,arrived,started,wait_ms FROM history WHERE instance=? AND id=? ORDER BY ply",
+      ).iterate(this.instance, room.id)
+    ) {
+      const ply = Number(row.ply);
+      if (ply > room.moves.length) break;
+      if (previous === ply - 1 && since !== undefined) {
+        times[ply - 1] = Math.max(0, Number(row.arrived) - since);
+      }
+      previous = ply;
+      since = Number(row.started);
+      waitMs = row.wait_ms === null ? undefined : Number(row.wait_ms);
+    }
+    const activeMs =
+      snapshot.turn && previous === room.moves.length && since !== undefined
+        ? Math.max(0, Date.now() - since)
+        : null;
+    return { ...snapshot, clock: { times, activeMs }, aiWaitMs: waitMs };
+  }
+  late(id: string, ply: number, answer: Choice) {
+    this.turns.prepare(
+      `UPDATE history SET late=? WHERE instance=? AND id=? AND ply=? AND late IS NULL AND expires>? AND json_extract(decision,'$.reason')='timeout'`,
+    )
+      .run(JSON.stringify(answer), this.instance, id, ply, Date.now());
+  }
+  analysis(room: Room) {
+    const entries = [];
+    for (
+      const row of this.turns.prepare(
+        "SELECT ply,decision,late FROM history WHERE instance=? AND id=? AND decision IS NOT NULL ORDER BY ply",
+      ).iterate(this.instance, room.id)
+    ) {
+      entries.push({
+        ply: Number(row.ply),
+        ai: JSON.parse(String(row.decision)) as Decision,
+        late: row.late ? JSON.parse(String(row.late)) as Choice : undefined,
+      });
+    }
+    return entries;
   }
   purge() {
     this.db.prepare("DELETE FROM rooms WHERE instance=? AND expires<=?").run(
       this.instance,
       Date.now(),
     );
+    this.turns.prepare("DELETE FROM history WHERE instance=? AND expires<=?")
+      .run(this.instance, Date.now());
   }
   close() {
+    this.turns.close();
     this.db.close();
   }
 }

@@ -17,6 +17,11 @@ const server = spawn(process.env.BUCKYOS_TOOL_ROOT + "/runtime/deno", [
 ], { stdio: ["ignore", "pipe", "inherit"] });
 const errors = [];
 let browser;
+async function switchMode(page, mode) {
+  await page.click("#diagnostic");
+  await page.click("[data-mode=" + mode + "]");
+  await page.click("#telemetry .close");
+}
 async function exportLog(page) {
   const pending = page.waitForEvent("download");
   await page.click("#export");
@@ -85,10 +90,10 @@ try {
       await host.locator("#invite:visible").waitFor();
       assert.equal(await host.inputValue("#invite"), link);
     }
-    await host.locator("#status.live").waitFor();
+    await host.locator("#status.live").waitFor({ state: "attached" });
     await guest.goto(link);
     await guest.getByRole("button", { name: "接受邀请" }).click();
-    await guest.locator("#status.live").waitFor();
+    await guest.locator("#status.live").waitFor({ state: "attached" });
     await host.locator("#cells button:enabled").first().waitFor();
     const positions = [112, 96, 113, 114, 97, 127, 82, 98, 67, 68, 52];
     for (const [i, p] of positions.entries()) {
@@ -116,7 +121,7 @@ try {
           await current.reload();
         }
         await resume.click();
-        await current.locator("#status.live").waitFor();
+        await current.locator("#status.live").waitFor({ state: "attached" });
         assert.equal(current.url(), room);
         assert.equal(
           await current.locator("#cells .black,#cells .white").count(),
@@ -129,7 +134,7 @@ try {
       }
       if (mode === "ws" && i === 4) {
         await current.reload();
-        await current.locator("#status.live").waitFor();
+        await current.locator("#status.live").waitFor({ state: "attached" });
         assert.equal(
           await current.locator("#cells .black,#cells .white").count(),
           4,
@@ -175,7 +180,15 @@ try {
       );
     }
     const logs = [];
+    let times;
     for (const [index, page] of pages.entries()) {
+      assert.equal(await page.locator("#clocks .current").count(), 0);
+      await page.click("#history");
+      const rows = await page.locator("#moveTimes tr").allInnerTexts();
+      assert.equal(rows.length, 11);
+      if (times) assert.deepEqual(rows, times);
+      times = rows;
+      await page.click("#timeHistory .close");
       await page.click("#diagnostic");
       const dialog = page.locator("#telemetry[open]");
       assert.equal(
@@ -253,7 +266,7 @@ try {
       );
       assert.ok(other.notifyMs >= 0);
     }
-    await host.click("[data-mode=" + (mode === "http" ? "ws" : "http") + "]");
+    await switchMode(host, mode === "http" ? "ws" : "http");
     await host.click("#diagnostic");
     assert.equal((await exportLog(host)).events[0].kind, "preference");
     host.once("dialog", (d) => d.accept());
@@ -284,13 +297,15 @@ try {
   );
   await fallback.goto(base);
   await fallback.click("#action");
-  await fallback.locator("[data-mode=http][aria-pressed=true]").waitFor();
-  await fallback.locator("#status.live").waitFor();
+  await fallback.locator("[data-mode=http][aria-pressed=true]").waitFor({
+    state: "attached",
+  });
+  await fallback.locator("#status.live").waitFor({ state: "attached" });
   assert.ok(
     (await fallback.locator("#events").textContent()).includes("回退至 HTTP"),
   );
   await fallback.unroute("**/ticket");
-  await fallback.click("[data-mode=ws]");
+  await switchMode(fallback, "ws");
   await fallback.waitForFunction(() =>
     document.getElementById("status").textContent === "WebSocket 已连接"
   );
@@ -298,8 +313,8 @@ try {
   await second.goto(await fallback.inputValue("#invite"));
   await second.click("#action");
   await fallback.locator("#cells button:enabled").first().waitFor();
-  await fallback.click("[data-mode=kernel]");
-  await fallback.locator("#status.live").waitFor();
+  await switchMode(fallback, "kernel");
+  await fallback.locator("#status.live").waitFor({ state: "attached" });
   await fallback.locator("#cells button").nth(110).click();
   await second.locator("#cells button:enabled").first().waitFor();
   await second.click("#action");
@@ -359,22 +374,46 @@ try {
   await ai.locator("#did").waitFor();
   await ai.click("#computer");
   await ai.click("#action");
-  await ai.locator("#status.live").waitFor();
+  await ai.locator("#status.live").waitFor({ state: "attached" });
   assert.equal(await ai.innerText("#white b"), "系统 AI");
+  assert.equal(await ai.isVisible("#analysis"), false);
+  assert.equal(await ai.isVisible("#channels"), false);
+  await ai.click("#diagnostic");
+  await ai.selectOption("#aiWait", "45000");
+  await ai.click("#telemetry .close");
+  await ai.click("#showAI");
+  await ai.locator("#analysisStatus").getByText(/落下第一枚/).waitFor();
+  await ai.waitForFunction(() =>
+    document.querySelector("#blackClock strong").textContent !== "00:00.0"
+  );
   for (const [i, mode] of ["ws", "http", "kernel"].entries()) {
     if (i) {
-      await ai.click("[data-mode=" + mode + "]");
-      await ai.locator("#status.live").waitFor();
+      await switchMode(ai, mode);
+      await ai.locator("#status.live").waitFor({ state: "attached" });
     }
     await ai.locator("#cells button").nth([112, 0, 224][i]).click();
     await ai.getByRole("heading", { name: "AI 思考中" }).waitFor();
     assert.equal(await ai.locator("#cells button:enabled").count(), 0);
+    if (!i) {
+      await ai.locator("#steps .waiting").waitFor();
+      assert.match(await ai.innerText("#aiInfo"), /45 秒/);
+    }
     await ai.locator("#cells .white").nth(i).waitFor();
     await ai.getByRole("heading", { name: "轮到你了" }).waitFor();
     if (i === 0) {
+      await ai.locator("#choices .chosen").waitFor();
+      assert.match(await ai.innerText("#steps"), /reasoning-medium/);
+      assert.equal(await ai.innerText("#analysisIntent"), "布局");
+      assert.match(await ai.innerText("#usageNote"), /4 个推理/);
+      assert.doesNotMatch(await ai.innerText("#analysis"), /private/);
+      await ai.screenshot({
+        path: "test-results/ai-detail.png",
+        fullPage: true,
+      });
+      await ai.click("#hideAI");
       await ai.click("#back");
       await ai.getByRole("link", { name: /系统 AI.*继续对局/ }).click();
-      await ai.locator("#status.live").waitFor();
+      await ai.locator("#status.live").waitFor({ state: "attached" });
       await ai.setViewportSize({ width: 390, height: 844 });
     }
     assert.match(
@@ -383,7 +422,28 @@ try {
     );
   }
   await ai.screenshot({ path: "test-results/ai-mobile.png", fullPage: true });
+  await ai.click("#history");
+  assert.equal(await ai.locator("#moveTimes tr").count(), 6);
+  await ai.screenshot({ path: "test-results/clocks-mobile.png" });
+  await ai.click("#timeHistory .close");
+  await ai.click("#showAI");
+  await ai.locator("#choices .chosen").waitFor();
+  await ai.click("#prevAI");
+  assert.match(await ai.innerText("#steps"), /接管/);
+  await ai.click("#nextAI");
+  assert.match(await ai.innerText("#latestAI"), /第 6 手/);
+  await ai.screenshot({
+    path: "test-results/ai-detail-mobile.png",
+    fullPage: true,
+  });
+  assert.ok(
+    await ai.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+  );
+  await ai.click("#hideAI");
   await ai.click("#diagnostic");
+  await ai.locator("#telemetry").evaluate((d) => d.scrollTop = 0);
+  assert.equal(await ai.inputValue("#aiWait"), "45000");
+  await ai.screenshot({ path: "test-results/settings-mobile.png" });
   const log = await exportLog(ai);
   const decisions = log.events.filter((e) => e.trace?.ai).reverse();
   const report = compareAI({ ...log, events: [...log.events, decisions[0]] });
@@ -419,6 +479,34 @@ try {
     ),
   );
   await ai.screenshot({ path: "test-results/ai-diagnostics.png" });
+  await ai.selectOption("#aiWait", "15000");
+  await ai.click("#telemetry .close");
+  await ai.setViewportSize({ width: 1366, height: 820 });
+  await ai.click("#showAI");
+  await ai.locator("#cells button").nth(14).click();
+  await ai.locator("#steps .waiting").waitFor();
+  await ai.screenshot({ path: "test-results/ai-wait.png", fullPage: true });
+  await ai.getByText(/迟到回复 · 未采用/).waitFor({ timeout: 24000 });
+  assert.match(await ai.innerText("#aiInfo"), /调用超时/);
+  assert.equal(await ai.locator("#cells .white").count(), 4);
+  assert.equal(
+    await ai.innerText("#analysisPoint"),
+    await ai.innerText("#choices .chosen"),
+  );
+  await ai.screenshot({ path: "test-results/ai-late.png", fullPage: true });
+  await ai.click("#hideAI");
+  await ai.click("#diagnostic");
+  const lateLog = await exportLog(ai);
+  const late = lateLog.events.find((e) => e.trace?.ai?.late).trace.ai;
+  assert.equal(late.reason, "timeout");
+  assert.equal(late.late.reasoningTokens, 4);
+  assert.ok(late.late.callMs > 15000);
+  assert.doesNotMatch(
+    JSON.stringify(lateLog),
+    /private|alice|session_token|choices|moves|point|did:/,
+  );
+  assert.equal(compareAI(lateLog).tokens, 384);
+  assert.equal(compareAI(lateLog).selected, 2);
   await ai.click("#telemetry .close");
   await ai.click("#action");
   await ai.locator("button[value=resign]").click();

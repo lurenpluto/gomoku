@@ -54,6 +54,13 @@
       <symbol id="close" viewBox="0 0 24 24">
         <path d="m6 6 12 12M6 18 18 6" />
       </symbol>
+      <symbol id="settingsIcon" viewBox="0 0 24 24">
+        <path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h5m4 0h9"/>
+        <circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/>
+      </symbol>
+      <symbol id="timeIcon" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>
+      </symbol>
     </svg>
     <div class="frame">
       <header>
@@ -63,6 +70,7 @@
           <button id="sound" aria-label="关闭声音"
             aria-pressed="true"><svg><use href="#audio"/></svg></button>
           <button id="rules"><svg><use href="#book"/></svg>规则</button>
+          <button id="diagnostic" aria-label="对局设置" aria-haspopup="dialog"><svg><use href="#settingsIcon"/></svg><span>设置</span></button>
         </div>
       </header>
       <main>
@@ -91,6 +99,10 @@
               <div class="player"
                 id="white"><i class="stone white"></i><div><b>待入座</b><small>执白</small></div></div>
             </div>
+            <div id="clocks" hidden>
+              <div id="blackClock"><span>本手</span><strong>00:00.0</strong><small></small></div>
+              <div id="whiteClock"><span>上手</span><strong>—</strong><small></small></div>
+            </div>
             <div id="target" hidden>
               <label for="audience">邀请对象</label>
               <select
@@ -101,22 +113,41 @@
             </div>
             <input id="invite" readonly aria-label="邀请链接" hidden>
             <p id="aiInfo" role="status" hidden></p>
+            <div class="inspectActions" id="inspectActions" hidden>
+              <button id="history" aria-haspopup="dialog"><svg><use href="#timeIcon"/></svg>用时记录</button>
+              <button id="showAI" aria-controls="analysis" aria-expanded="false" hidden><svg><use href="#spark"/></svg>AI 详情</button>
+            </div>
             <button id="action" class="primary" hidden
               disabled><svg><use href="#plus"/></svg><span></span></button>
             <a id="back" href="/" hidden>我的对局</a>
             <p id="message" role="status" hidden></p>
           </div>
-          <div class="network">
-            <div
-              class="label"><span><svg><use href="#radio"/></svg>同步方式</span><button id="diagnostic">通信记录 <span>↗</span></button></div>
-            <div id="channels" role="group" aria-label="同步方式">
-              <button data-mode="http">HTTP</button>
-              <button data-mode="ws" aria-pressed="true">WebSocket</button>
-              <button data-mode="kernel">内核事件</button>
-            </div>
-            <p id="status">双向长连接</p>
-          </div>
         </aside>
+        <section id="analysis" hidden aria-label="AI 落子详情">
+          <div class="inspectorHead">
+            <h2><svg><use href="#spark"/></svg>AI 落子详情</h2>
+            <button id="hideAI" aria-label="收起 AI 详情"><svg><use href="#close"/></svg></button>
+          </div>
+          <div id="browseAI">
+            <button id="prevAI" aria-label="上一手白棋"><svg><use href="#arrow"/></svg></button>
+            <button id="latestAI" title="跳到最新一手"></button>
+            <button id="nextAI" aria-label="下一手白棋"><svg><use href="#arrow"/></svg></button>
+          </div>
+          <p id="analysisStatus" role="status"></p>
+          <div id="analysisBody" hidden>
+            <div class="moveHeadline"><strong id="analysisPoint"></strong><span id="analysisIntent"></span></div>
+            <p id="commentary"></p>
+            <h3>调用过程</h3>
+            <ol id="steps"></ol>
+            <h3>候选落点</h3>
+            <div id="choices"></div>
+            <div id="modelUsage" hidden>
+              <h3>模型用量 <span>Token</span></h3>
+              <div id="usageNumbers"></div>
+              <p id="usageNote"></p>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
     <dialog id="help">
@@ -125,17 +156,40 @@
       <h2>对弈规则</h2>
       <ol>
         <li>房主执黑，好友或 AI 执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
-        <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过 15 秒时由本地棋手接管该手。可在通信记录中查看实际来源。</li>
+        <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过等待上限时由本地棋手接管该手。点「AI 详情」查看选点和用量。</li>
+        <li>双方入座后开始计时，离开棋盘期间继续计时。只记录已完成的落子，没有超时判负。</li>
         <li>横、竖或斜向连续五子及以上即获胜。自由规则，无禁手。棋盘落满无人获胜则为和棋。</li>
         <li>每局仅有一个白方席位。邀请链接和棋局自建房起保留 24 小时，认输结束本局。</li>
         <li>离开棋盘不会结束对局。打开“我的对局”可继续未结束的棋局。受邀账号若已退出登录，请重新打开原邀请链接。</li>
       </ol>
       <p id="helpMode"></p>
     </dialog>
-    <dialog id="telemetry">
+    <dialog id="timeHistory" aria-labelledby="timeHeading">
+      <button class="close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+      <h2 id="timeHeading">用时记录</h2>
+      <p>从轮到该方至服务端收到有效落子。离线和传输时间计入本手，缺失的记录显示为横线。</p>
+      <table><thead><tr><th>手数</th><th>执棋</th><th>位置</th><th>用时</th></tr></thead><tbody id="moveTimes"></tbody></table>
+      <p id="noMoves">暂未落子</p>
+    </dialog>
+    <dialog id="telemetry" aria-labelledby="settingsHeading">
       <button class="close"
         aria-label="关闭"><svg><use href="#close"/></svg></button>
-      <h2>通信记录</h2>
+      <h2 id="settingsHeading">对局设置</h2>
+      <div class="network">
+        <div class="label"><span><svg><use href="#radio"/></svg>同步方式</span></div>
+        <div id="channels" role="group" aria-label="同步方式">
+          <button data-mode="http">HTTP</button>
+          <button data-mode="ws" aria-pressed="true">WebSocket</button>
+          <button data-mode="kernel">内核事件</button>
+        </div>
+        <p id="status">双向长连接</p>
+        <div id="waitSetting" hidden>
+          <label for="aiWait">AI 等待上限</label>
+          <select id="aiWait"><option value="15000">15 秒</option><option value="30000">30 秒</option><option value="45000">45 秒</option></select>
+          <p>下一次落黑棋生效。超时后由本地棋手接管，模型仍可能产生用量。</p>
+        </div>
+      </div>
+      <h3>通信记录</h3>
       <p id="environment"></p>
       <p id="roomInfo"></p>
       <p id="aiSummary" hidden></p>

@@ -123,12 +123,33 @@ export function aiLabel(ai) {
   return why + "，本地接管" + time;
 }
 
+export function mergeLate(turns) {
+  let updated = false;
+  for (const { ply, late } of turns) {
+    if (!late) continue;
+    const item = events.find((e) =>
+      e.trace?.ai?.reason === "timeout" && e.trace.revision === ply + 1
+    );
+    if (item && !item.trace.ai.late) {
+      item.trace.ai.late = late.ai;
+      updated = true;
+    }
+  }
+  if (updated) {
+    save();
+    summarizeAI();
+    if (selected) selected.click();
+  }
+}
+
 function summarizeAI() {
   const samples = events.filter((e) => e.trace?.ai).map((e) => e.trace.ai);
   $("aiSummary").hidden = !samples.length;
   if (!samples.length) return;
   const calls = samples.filter((a) => Number.isFinite(a.callMs));
-  const reported = calls.filter((a) => Number.isFinite(a.totalTokens));
+  const reported = calls.map((a) => a.late ?? a).filter((a) =>
+    Number.isFinite(a.totalTokens)
+  );
   const tokens = reported.reduce((sum, a) => sum + a.totalTokens, 0);
   const count = (source) => samples.filter((a) => a.source === source).length;
   const notes = [
@@ -159,17 +180,27 @@ function inspect(item, button) {
   $("commitMs").textContent = duration(trace.commitMs);
   $("notifyMs").textContent = duration(item.notifyMs);
   const notes = ["服务端提交共 " + trace.serverMs + " ms"];
+  if (Number.isFinite(item.turnMs)) {
+    notes.unshift("本手用时 " + (item.turnMs / 1000).toFixed(2) + " 秒");
+  }
   if (trace.ai) {
     const ai = trace.ai;
     notes.unshift(aiLabel(ai));
-    if (ai.model) notes.push(ai.model);
+    const reply = ai.late ?? ai;
+    if (reply.model) notes.push(reply.model);
+    if (ai.late) notes.push("迟到回复 " + reply.callMs + " ms，未采用");
     if (ai.source === "fallback") notes.push(ai.reason);
     if (Number.isFinite(ai.callMs)) {
       notes.push(
-        "Token 输入 " + duration(ai.inputTokens) + " / 输出 " +
-          duration(ai.outputTokens) + " / 合计 " + duration(ai.totalTokens),
+        "Token 输入 " + duration(reply.inputTokens) + " / 输出 " +
+          duration(reply.outputTokens) + " / 合计 " +
+          duration(reply.totalTokens),
       );
     }
+  }
+  if (trace.ai) {
+    const value = (trace.ai.late ?? trace.ai).reasoningTokens;
+    if (value !== undefined) notes.push("输出含推理 " + value);
   }
   if (poll) notes.push("接收请求鉴权 " + poll.authMs + " ms");
   if (item.sinceCommitMs !== undefined) {
@@ -211,6 +242,7 @@ export function record(text, fields) {
 $("diagnostic").onclick = () => {
   summarizeAI();
   $("telemetry").showModal();
+  $("telemetry").scrollTop = 0;
 };
 $("clearLog").onclick = () => {
   if (!confirm("清空此浏览器中的本局通信记录？棋局会保留。")) return;

@@ -103,6 +103,10 @@ globalThis.fetch = async (input, init) => {
       assert.equal(params.disable.web_search, true);
       assert.equal(params.response_format.type, "json_schema");
       assert.equal(params.response_format.json_schema.strict, true);
+      assert.ok(
+        params.response_format.json_schema.schema.properties.intent.enum
+          .includes("布局"),
+      );
       assert.match(params.idempotency_key, /^[0-9a-f]{64}$/);
       assert.doesNotMatch(
         JSON.stringify(params),
@@ -156,6 +160,7 @@ try {
   assert.ok((await page.text()).includes("松间五子棋"));
   const config = await (await http(base + "/api/config")).json();
   assert.match(config.version, /^\d+\.\d+\.\d+$/);
+  assert.equal((await http(base + "/turns.js")).status, 200);
   const ui = await http(base + "/diagnostics.js");
   assert.equal(ui.status, 200);
   assert.match(await ui.text(), /schemaVersion: 2/);
@@ -215,6 +220,7 @@ try {
   assert.ok(aiRoom.ai && !aiRoom.invitation);
   const aiPath = "/" + aiRoom.id;
   await request(aiPath, guest, undefined, 403);
+  await request(aiPath + "/analysis", guest, undefined, 403);
   assert.equal(observed.filter((m) => m === "resource.share.issue").length, 1);
   for (const revision of [1, 3]) {
     await request(aiPath + "/play", owner, {
@@ -244,6 +250,10 @@ try {
       assert.equal(update.trace.ai.reason, "quota_exhausted");
     }
   }
+  const details = await request(aiPath + "/analysis", owner);
+  assert.equal(details.analysis.turns.length, 2);
+  assert.equal(details.analysis.turns[1].ai.reason, "quota_exhausted");
+  assert.ok((await request(aiPath, owner)).clock.times.every(Number.isFinite));
   assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 2);
   console.log("PIKG / AppService SDK + mock kRPC", observed);
 } finally {

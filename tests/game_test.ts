@@ -80,6 +80,48 @@ Deno.test("SQLite 重开恢复、跨实例隔离、过期", async () => {
   }
 });
 
+Deno.test("入座前不计时，双方逐手用时相同，重开与认输保留记录，旧局不补造时间", async () => {
+  const dir = await Deno.makeTempDir({ dir: "/tmp" });
+  const file = dir + "/game.sqlite";
+  let db = new Rooms(file, "owner");
+  try {
+    const room = create(a.id);
+    db.put(room);
+    assert.equal(db.state(room, a).clock.activeMs, null);
+    join(room, b.id);
+    db.put(room);
+    await delay(20);
+    db.put(room);
+    assert.ok(db.state(room, b).clock.activeMs! >= 15);
+    const arrived = Date.now();
+    await delay(45);
+    play(room, a, { type: "move", point: 112, revision: 1 });
+    db.put(room, arrived);
+    const time = db.state(room, b).clock.times[0]!;
+    assert.ok(time >= 15);
+    const control = db.state(room, a).clock;
+    assert.deepEqual(control.times, [time]);
+    db.close();
+    db = new Rooms(file, "owner");
+    assert.deepEqual(db.state(db.get(room.id), b).clock.times, [time]);
+    await delay(11);
+    play(room, b, { type: "move", point: 111, revision: 2 });
+    db.put(room);
+    play(room, a, { type: "resign", revision: 3 });
+    db.put(room);
+    const ended = db.state(room, b).clock;
+    assert.equal(ended.activeMs, null);
+    assert.equal(ended.times.length, 2);
+    assert.ok(ended.times[1]! >= 10);
+    const old = run([0, 1, 2]);
+    db.put(old);
+    assert.deepEqual(db.state(old, a).clock.times, [null, null, null]);
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("单席邀请、HTTP 长轮询、抢座、越权、重复落子、认输", async () => {
   const server = serve();
   try {

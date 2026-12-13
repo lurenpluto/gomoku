@@ -3,6 +3,7 @@ import type { buckyos } from "./sdk.ts";
 import type { Room } from "./game.ts";
 
 export type Chat = ReturnType<typeof buckyos.getAiccClient>["helperLlmChat"];
+const intentions = ["进攻", "防守", "连接", "牵制", "布局"];
 export type Decision = {
   source: "aicc" | "tactic" | "local" | "fallback";
   reason?: string;
@@ -10,6 +11,8 @@ export type Decision = {
   model?: string;
   inputTokens?: number;
   outputTokens?: number;
+  reasoningTokens?: number;
+  intent?: string;
   totalTokens?: number;
 };
 
@@ -68,7 +71,7 @@ function request(room: Room, choices: number[]): Parameters<Chat>[0] {
       content: [{
         type: "text",
         text:
-          '15×15 自由五子棋，黑先白后，五连或长连获胜。你执白。moves 是交替落子历史，位置编号为 15*y+x，左上角为 0。兼顾进攻和防守，从 choices 中选一处。只输出 {"point":整数}。\n' +
+          "15×15 自由五子棋，黑先白后，五连或长连获胜。你执白。moves 是交替落子历史，位置编号为 15*y+x，左上角为 0。从 choices 选一处，给棋友一个公开的棋招标签。只输出 JSON，point 为落点整数，intent 从进攻、防守、连接、牵制、布局中选一个。\n" +
           JSON.stringify({ moves: room.moves, choices }),
       }],
     }],
@@ -80,8 +83,11 @@ function request(room: Room, choices: number[]): Parameters<Chat>[0] {
         schema: {
           type: "object",
           additionalProperties: false,
-          required: ["point"],
-          properties: { point: { type: "integer", enum: choices } },
+          required: ["point", "intent"],
+          properties: {
+            point: { type: "integer", enum: choices },
+            intent: { type: "string", enum: intentions },
+          },
         },
       },
     },
@@ -127,41 +133,31 @@ function count(value?: number) {
     : undefined;
 }
 
-export async function decide(
+export type Choice = { point: number; ai: Decision };
+
+async function ask(
   room: Room,
-  chat?: Chat,
-  signal?: AbortSignal,
-  timeoutMs = 15000,
-): Promise<{ point: number; ai: Decision }> {
-  const { choices, tactic } = shortlist(room.moves);
+  chat: Chat,
+  choices: number[],
+  start: number,
+): Promise<Choice> {
   const point = choices[0];
-  if (tactic) return { point, ai: { source: "tactic", reason: tactic } };
-  if (!chat) return { point, ai: { source: "local" } };
   const ai: Decision = { source: "fallback" };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const interrupted = Promise.withResolvers<never>();
-  const cancel = () => interrupted.reject({ code: "cancelled" });
-  const start = performance.now();
   try {
-    signal?.throwIfAborted();
-    signal?.addEventListener("abort", cancel, { once: true });
-    timer = setTimeout(
-      () => interrupted.reject({ code: "timeout" }),
-      timeoutMs,
-    );
-    const result = await Promise.race([
-      chat(request(room, choices)),
-      interrupted.promise,
-    ]);
+    const result = await chat(request(room, choices));
     const usage = result.usage;
     ai.inputTokens = count(usage?.input_tokens);
     ai.outputTokens = count(usage?.output_tokens);
+    ai.reasoningTokens = count(usage?.reasoning_tokens);
     ai.totalTokens = count(usage?.total_tokens) ??
       (ai.inputTokens !== undefined && ai.outputTokens !== undefined
         ? ai.inputTokens + ai.outputTokens
         : undefined);
     const model = result.route_trace?.final_model?.split("@")[0];
-    if (model && /^[a-zA-Z0-9._/-]{1,96}$/.test(model)) ai.model = model;
+    if (
+      model && /^[a-zA-Z0-9._/-]+(?::[a-zA-Z0-9._-]+)?$/.test(model) &&
+      model.length <= 96
+    ) ai.model = model;
     if (result.status !== "succeeded") {
       ai.reason = result.status === "running"
         ? "running"
@@ -178,18 +174,60 @@ export async function decide(
       ai.reason = "invalid_json";
       return { point, ai };
     }
-    if (!choices.includes(answer?.point) || Object.keys(answer).length !== 1) {
+    if (
+      !choices.includes(answer?.point) ||
+      Object.keys(answer).some((k) => k !== "point" && k !== "intent")
+    ) {
       ai.reason = "invalid_move";
       return { point, ai };
     }
     ai.source = "aicc";
+    if (intentions.includes(answer.intent)) ai.intent = answer.intent;
     return { point: answer.point, ai };
   } catch (error) {
     ai.reason = reason(error);
     return { point, ai };
   } finally {
+    ai.callMs = Math.round((performance.now() - start) * 100) / 100;
+  }
+}
+
+export async function decide(
+  room: Room,
+  chat?: Chat,
+  signal?: AbortSignal,
+  timeoutMs = 15000,
+  onLate?: (answer: Choice) => void,
+): Promise<Choice> {
+  const { choices, tactic } = shortlist(room.moves);
+  const point = choices[0];
+  if (tactic) return { point, ai: { source: "tactic", reason: tactic } };
+  if (!chat) return { point, ai: { source: "local" } };
+  const start = performance.now();
+  const interrupted = Promise.withResolvers<"timeout" | "cancelled">();
+  const cancel = () => interrupted.resolve("cancelled");
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(() => interrupted.resolve("timeout"), timeoutMs);
+  try {
+    const pending = ask(room, chat, choices, start);
+    const result = await Promise.race([pending, interrupted.promise]);
+    if (typeof result !== "string") return result;
+    if (result === "timeout" && onLate) {
+      void pending.then(onLate).catch(() =>
+        console.warn("迟到的 AI 用量未保存")
+      );
+    }
+    return {
+      point,
+      ai: {
+        source: "fallback",
+        reason: result,
+        callMs: Math.round((performance.now() - start) * 100) / 100,
+      },
+    };
+  } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
-    ai.callMs = Math.round((performance.now() - start) * 100) / 100;
   }
 }
