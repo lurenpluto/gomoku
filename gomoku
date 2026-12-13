@@ -17,11 +17,14 @@ case "${1:-dev}" in
     exec "$deno" test --unstable-sloppy-imports --allow-env --allow-read=app,/tmp --allow-write=/tmp --allow-net=127.0.0.1 "${suite[@]}" ;;
   browser)
     exec node tests/browser.mjs ;;
+  agent-probe)
+    node tests/agent-embed.mjs
+    exec "$deno" run --no-config --no-remote --deny-net --allow-env --allow-read=app,"$BUCKYOS_TOOL_ROOT/cli" tests/agent-bucket.mjs "$BUCKYOS_TOOL_ROOT" ;;
   pack)
     "$cli" pikg doctor dapp_meta | node -e 'let d=JSON.parse(require("fs").readFileSync(0));console.log(d.data?.checks||d.error);if(!d.data?.healthy)process.exit(1)'
     "$cli" pikg build dapp_meta
     "$cli" pikg pack dapp_dist
     "$cli" pikg info "dapp_dist/$(node -p 'require("./dapp_meta/pikg.json").pikg_file')"
     node tests/package.mjs ;;
-  *) echo "usage: ./gomoku [dev|check|test|live|browser|pack]"; exit 2 ;;
+  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|pack]"; exit 2 ;;
 esac

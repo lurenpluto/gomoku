@@ -20,6 +20,8 @@
 
 ## 人机对战
 
+与个人 Jarvis 对战的第二阶段调研、离线验证和真机验收步骤见 [Agent 对战方案](AGENT-PLAY.md)。当前版本的对战入口仍使用 AICC。
+
 安装账号在首页选择「人机对战」并点「开始人机对战」。若已有可继续的棋局，先点「新建对局」。从开局到首次落黑棋之前不会调用模型。人机对局不生成分享链接，无需第二个 Zone，也不会唤醒个人 Jarvis。局域网开发版提供本地棋手，无需真实 AI 资源。
 
 安装版使用 AppService 会话，可能消耗安装账号的 AI 额度。模型会收到规则、棋谱和候选点，具体模型服务可能在 Zone 之外。默认与手动模式都禁用联网搜索。不要在未确认模型配置时用真实对局做压力测试。
@@ -166,6 +168,7 @@ node scripts/compare-logs.mjs black.json white.json
 | `./gomoku check` | 用系统 SDK 类型执行 Deno check 和 lint |
 | `node --test tests/deploy-ood.test.mjs` | 用模拟 CLI 和临时文件验证部署、身份、版本、权限和状态检查 |
 | `./gomoku test` | 规则、并发入座、恢复、HTTP、WebSocket、模拟平台回调和权限拒绝，以及 AI 选点、去重、迟到回包、超时和完整对弈 |
+| `./gomoku agent-probe` | 用真实 SDK 验证模拟跨域会话、CLI 条件写入和按版本读回落点。无需登录，不调用模型 |
 | `./gomoku live` | 本机 `127.0.0.1:3180/kapi` 真实 kevent + kmsg 完整一局，另测丢弃 kevent 后补读 |
 | `./gomoku browser` | 用 ext-core 的 Chromium 和 Playwright 启动独立桌面、手机视口，三种方式对战、标题防误触、双方回局、刷新、终局移除、模拟建连失败、混合通道和认输。实际下载并比对两份日志，检查记录恢复、脱敏、逐手配对和清空 |
 | `./gomoku pack` | PIKG doctor、build、pack、info，再从构建出的 `script.tar.gz` 解包启动正式入口，以真实 SDK 和模拟系统 RPC 验证登录重试、资源分享、双人落子、AICC 请求和额度拒绝 |
