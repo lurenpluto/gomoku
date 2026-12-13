@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = Deno.args[0];
+const app = "gomoku.lurenpluto.bns.did", instance = app + "@alice";
+const target = { kind: "app", app_instance_id: instance };
+const share = "inv-packed", did = "did:bns:bob";
+const fake = (claims) =>
+  "fixture." +
+  btoa(
+    JSON.stringify({
+      iss: "verify-hub",
+      exp: Math.floor(Date.now() / 1000) + 7200,
+      ...claims,
+    }),
+  ).replaceAll("=", "") + ".fixture";
+const service = fake({
+  principal_kind: "app",
+  appid: app,
+  app_instance_id: instance,
+  app_owner_user_id: "alice",
+  sub: "alice",
+});
+const owner = fake({ principal_kind: "user", sub: "alice" });
+const guest = fake({
+  principal_kind: "user",
+  sub: did,
+  restricted: true,
+  resource_share: share,
+  resource_share_did: did,
+});
+for (
+  const [key, value] of Object.entries({
+    APP_ID: app,
+    APP_DID: "did:bns:gomoku.lurenpluto",
+    APP_INSTANCE_ID: instance,
+    APP_TOKEN: "fixture-device",
+    SERVICE_PORT: "0",
+    OWNER_USER_ID: "alice",
+    HOST_GATEWAY: "test.invalid",
+    ZONE_HOST: "zone.invalid",
+    DATA_DIR: root,
+  })
+) Deno.env.set("BUCKYOS_" + key, value);
+
+const local = Deno.serve;
+let server, base, shareRequest;
+Deno.serve = (spec, handler) => {
+  assert.equal(spec.hostname, "0.0.0.0");
+  server = local({ ...spec, hostname: "127.0.0.1", onListen() {} }, handler);
+  base = "http://127.0.0.1:" + server.addr.port;
+  return server;
+};
+const http = globalThis.fetch;
+const observed = [];
+const json = { "content-type": "application/json" };
+async function callback(operation) {
+  const { resource_id, callback_secret } = shareRequest;
+  const response = await http(
+    base + "/sdk/appservice/resource-share/callback",
+    {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({
+        operation,
+        invite_id: share,
+        resource_id,
+        callback_secret,
+        did,
+      }),
+    },
+  );
+  const data = await response.json();
+  assert.equal(data.ok, true);
+  return data;
+}
+let failure;
+globalThis.fetch = async (input, init) => {
+  try {
+    const { method, params, sys } = JSON.parse(init.body);
+    observed.push(method);
+    const serviceName = method === "resource.share.issue"
+      ? "control-panel"
+      : "verify-hub";
+    assert.equal(String(input), "http://test.invalid:3180/kapi/" + serviceName);
+    const response = (result) => Response.json({ result, sys: [sys[0]] });
+    if (method === "login_by_jwt") {
+      assert.deepEqual(params.target, target);
+      assert.equal(params.jwt, "fixture-device");
+      if (observed.length === 1) {
+        return new Response("gateway starting", { status: 503 });
+      }
+      return response({ session_token: service, refresh_token: "fixture" });
+    }
+    assert.equal(sys[1], service);
+    if (method === "verify_token") {
+      assert.deepEqual(params.expected_target, target);
+      return response([owner, guest].includes(params.session_token));
+    }
+    assert.equal(method, "resource.share.issue");
+    assert.deepEqual(params.audience, { kind: "open" });
+    shareRequest = params;
+    assert.equal((await callback("inspect")).sharer, "alice");
+    return response({
+      invite_id: share,
+      url: "https://zone.invalid/sso/share/" + share,
+    });
+  } catch (error) {
+    failure = error;
+    throw error;
+  }
+};
+try {
+  await import(pathToFileURL(join(root, "main.ts")).href);
+  const page = await http(base + "/");
+  assert.ok((await page.text()).includes("松间五子棋"));
+  const config = await (await http(base + "/api/config")).json();
+  assert.match(config.version, /^\d+\.\d+\.\d+$/);
+  const ui = await http(base + "/diagnostics.js");
+  assert.equal(ui.status, 200);
+  assert.match(await ui.text(), /schemaVersion: 2/);
+  const request = async (path, token, data, status = 200) => {
+    const r = await http(base + "/api/rooms" + path, {
+      method: data ? "POST" : "GET",
+      headers: {
+        ...json,
+        "x-gomoku": "1",
+        cookie: "buckyos_session_token=" + token,
+      },
+      body: data ? JSON.stringify(data) : undefined,
+    });
+    const result = await r.json();
+    if (failure) throw failure;
+    assert.equal(r.status, status, JSON.stringify(result));
+    if (path.endsWith("/play")) {
+      assert.equal(result.trace.side, token === owner ? "black" : "white");
+      assert.equal(result.trace.revision, result.state.revision);
+      assert.equal(result.trace.transport, "http");
+    }
+    return result.state ?? result;
+  };
+  await request("", "invalid", {}, 401);
+  await request("", "invalid", undefined, 401);
+  assert.deepEqual(await request("", owner), { canCreate: true, rooms: [] });
+  const initial = await request("", owner, { did: "" }, 201);
+  const path = "/" + initial.id;
+  assert.equal(initial.invitation, "https://zone.invalid/sso/share/" + share);
+  await callback("prepare");
+  await callback("commit");
+  await callback("resume");
+  assert.deepEqual(await request("", guest), {
+    canCreate: false,
+    rooms: [{
+      id: initial.id,
+      me: "white",
+      turn: "black",
+      count: 0,
+      waiting: false,
+      expires: initial.expires,
+    }],
+  });
+  await request(path + "/play", owner, {
+    type: "move",
+    point: 112,
+    revision: 1,
+  });
+  await request(path + "/play", guest, {
+    type: "move",
+    point: 113,
+    revision: 2,
+  });
+  assert.deepEqual((await request(path, owner)).moves, [112, 113]);
+  console.log("PIKG / AppService SDK + mock kRPC", observed);
+} finally {
+  if (failure) console.error(failure);
+  await server?.shutdown();
+  globalThis.fetch = http;
+}
+Deno.exit(0);

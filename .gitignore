@@ -1,0 +1,6 @@
+/app/sdk/
+/dapp_dist/
+/.local/
+/test-results/
+*.sqlite*
+.DS_Store

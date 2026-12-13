@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="theme-color" content="#0a211f">
+    <title>松间五子棋</title>
+    <link rel="icon" href="/icon.svg">
+    <link rel="stylesheet" href="/game.css">
+    <link rel="modulepreload" href="/diagnostics.js">
+    <script type="module" src="/game.js"></script>
+  </head>
+  <body>
+    <svg aria-hidden="true" class="icons" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="audio" viewBox="0 0 24 24">
+        <path d="M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14" />
+      </symbol>
+      <symbol id="mute" viewBox="0 0 24 24">
+        <path d="M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6l-6 6" />
+      </symbol>
+      <symbol id="book" viewBox="0 0 24 24">
+        <path
+          d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14" />
+      </symbol>
+      <symbol id="plus" viewBox="0 0 24 24">
+        <circle cx="9" cy="7" r="4" />
+        <path d="M2 21v-2c0-7 14-7 14 0v2m3-15v7m-3.5-3.5h7" />
+      </symbol>
+      <symbol id="link" viewBox="0 0 24 24">
+        <path
+          d="M9 15l6-6m-5-3 2-2a5.7 5.7 0 0 1 8 8l-2 2m-4 4-2 2a5.7 5.7 0 0 1-8-8l2-2" />
+      </symbol>
+      <symbol id="check" viewBox="0 0 24 24">
+        <path d="m4 12 5 5L20 6" />
+      </symbol>
+      <symbol id="flag" viewBox="0 0 24 24">
+        <path d="M5 22V4c5-4 9 3 15 0v11c-6 3-10-4-15 0" />
+      </symbol>
+      <symbol id="arrow" viewBox="0 0 24 24">
+        <path d="M4 12h16m-7-7 7 7-7 7" />
+      </symbol>
+      <symbol id="restart" viewBox="0 0 24 24">
+        <path d="M3 10a9 9 0 1 1 1 7M3 4v6h6" />
+      </symbol>
+      <symbol id="radio" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="1.5" />
+        <path
+          d="M7.8 8a6 6 0 0 0 0 8m8.4-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14" />
+      </symbol>
+      <symbol id="close" viewBox="0 0 24 24">
+        <path d="m6 6 12 12M6 18 18 6" />
+      </symbol>
+    </svg>
+    <div class="frame">
+      <header>
+        <div class="brand"><img src="/icon.svg" width="40" height="40" alt="">松间五子棋<small>GOMOKU</small></div>
+        <div class="tools">
+          <span class="platform"><i></i><span id="platform">连接中</span></span>
+          <button id="sound" aria-label="关闭声音"
+            aria-pressed="true"><svg><use href="#audio"/></svg></button>
+          <button id="rules"><svg><use href="#book"/></svg>规则</button>
+        </div>
+      </header>
+      <main>
+        <section class="board" aria-label="十五路棋盘">
+          <div class="wood">
+            <div id="grid" class="grid"></div>
+            <div id="axes" aria-hidden="true"></div>
+            <div id="cells" class="cells" role="group"
+              aria-label="落子交叉点"></div>
+          </div>
+        </section>
+        <aside>
+          <div class="scenery"></div>
+          <div class="play">
+            <h1 id="title" aria-live="polite">正在读取棋局</h1>
+            <p id="subtitle"></p>
+            <nav id="games" aria-label="可继续的对局" hidden></nav>
+            <div class="versus" id="seats" hidden>
+              <div class="player"
+                id="black"><i class="stone black"></i><div><b>我</b><small>执黑</small></div></div>
+              <span class="vs">VS</span>
+              <div class="player"
+                id="white"><i class="stone white"></i><div><b>待入座</b><small>执白</small></div></div>
+            </div>
+            <div id="target" hidden>
+              <label for="audience">邀请对象</label>
+              <select
+                id="audience"><option value="directed">指定好友 DID</option><option value="open">持链接登录的首位好友</option></select>
+              <input id="did" aria-label="好友 DID" maxlength="256"
+                placeholder="did:bns:好友名称" autocomplete="off"
+                spellcheck="false">
+            </div>
+            <input id="invite" readonly aria-label="邀请链接" hidden>
+            <button id="action" class="primary" hidden
+              disabled><svg><use href="#plus"/></svg><span></span></button>
+            <a id="back" href="/" hidden>我的对局</a>
+            <p id="message" role="status" hidden></p>
+          </div>
+          <div class="network">
+            <div
+              class="label"><span><svg><use href="#radio"/></svg>同步方式</span><button id="diagnostic">通信记录 <span>↗</span></button></div>
+            <div id="channels" role="group" aria-label="同步方式">
+              <button data-mode="http">HTTP</button>
+              <button data-mode="ws" aria-pressed="true">WebSocket</button>
+              <button data-mode="kernel">内核事件</button>
+            </div>
+            <p id="status">双向长连接</p>
+          </div>
+        </aside>
+      </main>
+    </div>
+    <dialog id="help">
+      <button class="close"
+        aria-label="关闭"><svg><use href="#close"/></svg></button>
+      <h2>对弈规则</h2>
+      <ol>
+        <li>房主执黑，好友执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
+        <li>横、竖或斜向连续五子及以上即获胜。自由规则，无禁手。棋盘落满无人获胜则为和棋。</li>
+        <li>每局仅有一个白方席位。邀请链接和棋局自建房起保留 24 小时，认输结束本局。</li>
+        <li>离开棋盘不会结束对局。打开“我的对局”可继续未结束的棋局。受邀账号若已退出登录，请重新打开原邀请链接。</li>
+      </ol>
+      <p id="helpMode"></p>
+    </dialog>
+    <dialog id="telemetry">
+      <button class="close"
+        aria-label="关闭"><svg><use href="#close"/></svg></button>
+      <h2>通信记录</h2>
+      <p id="environment"></p>
+      <p id="roomInfo"></p>
+      <section id="timings" hidden>
+        <div class="sample"><b id="turnTrace"></b><span>单位 ms</span></div>
+        <dl>
+          <div><dt>本端确认</dt><dd id="ackMs"></dd></div>
+          <div><dt>提交鉴权</dt><dd id="authMs"></dd></div>
+          <div><dt>棋局处理</dt><dd id="commitMs"></dd></div>
+          <div><dt>通知就绪</dt><dd id="notifyMs"></dd></div>
+        </dl>
+        <p id="timingNote"></p>
+      </section>
+      <div class="sample"><b>最近事件</b><span>点选落子记录查看耗时</span></div>
+      <ol id="events" aria-live="polite"></ol>
+      <details>
+        <summary>如何读这些耗时</summary>
+        <p>本端确认从发起提交算到本设备收到更新。服务端提交包含鉴权、规则检查和写入。通知就绪从写入算到服务器准备推送或返回更新，内核模式包含等待 kmsg 确认的时间。对方设备的网络与显示耗时另计。</p>
+        <p>分享回调按同一棋局的鉴权时间窗统计，可能涉及并发请求。快照回查、对方落子或缺少样本时，不适用的数字显示为横线。</p>
+      </details>
+      <p id="retention">本浏览器保留最近 4 份对局记录，每份最多 512 条，到期后下次打开清理。导出不含身份、邀请链接或棋谱。</p>
+      <div class="logActions">
+        <button id="clearLog">清空记录</button>
+        <button class="secondary" id="export">导出 JSON</button>
+      </div>
+    </dialog>
+    <dialog id="giveUp">
+      <h2>确认认输？</h2>
+      <p>本局将立即结束，对方获胜。</p>
+      <form
+        method="dialog"><button class="secondary" value="cancel">继续对弈</button><button class="primary" value="resign">认输</button></form>
+    </dialog>
+  </body>
+</html>

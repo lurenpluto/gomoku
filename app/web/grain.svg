@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 640" preserveAspectRatio="none">
+  <filter id="wood" x="0" y="0" width="100%" height="100%">
+    <feTurbulence type="fractalNoise" baseFrequency=".009 .32" numOctaves="3" seed="17" stitchTiles="stitch" result="fine"/>
+    <feTurbulence type="fractalNoise" baseFrequency=".008 .032" numOctaves="3" seed="79" stitchTiles="stitch" result="direction"/>
+    <feDisplacementMap in="fine" in2="direction" scale="42" xChannelSelector="R" yChannelSelector="G"/>
+    <feColorMatrix type="saturate" values="0"/>
+    <feComponentTransfer><feFuncR type="linear" slope="2.5" intercept="-.75"/><feFuncG type="linear" slope="2.5" intercept="-.75"/><feFuncB type="linear" slope="2.5" intercept="-.75"/><feFuncA type="linear" slope="0" intercept="1"/></feComponentTransfer>
+  </filter>
+  <path filter="url(#wood)" d="M0 0H640V640H0Z"/>
+</svg>

@@ -1,0 +1,640 @@
+import { downloadLog, openLog, preference, record } from "./diagnostics.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (parent, tag, cls = "") => {
+  const node = document.createElement(tag);
+  node.className = cls;
+  parent.append(node);
+  return node;
+};
+const coord = (p) =>
+  String.fromCharCode(65 + p % 15) + (1 + Math.floor(p / 15));
+const cells = [];
+for (let i = 0; i < 15; i++) {
+  const pos = i * 100 / 14 + "%";
+  el($("grid"), "i", "axis").style.top = pos;
+  el($("grid"), "i", "axis column").style.left = pos;
+  for (const side of ["-3.65%", "103.65%"]) {
+    const x = el($("axes"), "span"), y = el($("axes"), "span");
+    x.textContent = String.fromCharCode(65 + i);
+    x.style.left = pos;
+    x.style.top = side;
+    y.textContent = i + 1;
+    y.style.top = pos;
+    y.style.left = side;
+  }
+}
+for (const p of [48, 56, 112, 168, 176]) {
+  const dot = el($("grid"), "i", "star");
+  dot.style.left = p % 15 * 100 / 14 + "%";
+  dot.style.top = Math.floor(p / 15) * 100 / 14 + "%";
+}
+for (let p = 0; p < 225; p++) {
+  const cell = el($("cells"), "button");
+  cell.disabled = true;
+  cell.setAttribute("aria-label", coord(p));
+  cell.onclick = () => submit("move", p);
+  cell.onkeydown = (e) => {
+    const offset =
+      { ArrowLeft: -1, ArrowRight: 1, ArrowDown: 15, ArrowUp: -15 }[e.key];
+    if (!offset) return;
+    e.preventDefault();
+    let next = p + offset;
+    while (cells[next]?.disabled) next += offset;
+    cells[next]?.focus();
+  };
+  cells.push(cell);
+}
+
+const descriptions = {
+  ws: "WebSocket 双向长连接",
+  http: "HTTP 长轮询",
+  kernel: "kevent 唤醒 · kmsg 确认",
+};
+const pathId = location.pathname.match(/^\/room\/([a-f0-9-]{36})$/)?.[1];
+const secret = new URLSearchParams(location.hash.slice(1)).get("invite");
+const channels = [...$("channels").children];
+let mode = preference("transport") || "ws";
+if (!channels.some((btn) => btn.dataset.mode === mode)) mode = "ws";
+let zone,
+  appVersion,
+  player,
+  token,
+  state,
+  action,
+  activeSocket,
+  pending,
+  refreshing;
+let epoch = 0, connected = false, joining = false, abort, submitTimer;
+let sound = preference("sound") !== "off", audio;
+const heading = (title, subtitle) => {
+  $("title").textContent = title;
+  $("subtitle").textContent = subtitle;
+};
+const message = (text) => {
+  $("message").textContent = text;
+  $("message").hidden = !text;
+};
+const icon = (button, id) =>
+  $(button).querySelector("use").setAttribute("href", "#" + id);
+const apiBase = () => "/api/rooms/" + state.id;
+function log(text, fields = {}) {
+  record(text, { mode, revision: state?.revision, ...fields });
+}
+const elapsed = (start) => Math.round((performance.now() - start) * 100) / 100;
+function logFailure(label, error, duration) {
+  const httpStatus = Number.isInteger(error.status) ? error.status : undefined;
+  const closeCode = Number.isInteger(error.closeCode)
+    ? error.closeCode
+    : undefined;
+  const reason = httpStatus
+    ? "HTTP " + httpStatus
+    : closeCode
+    ? "WebSocket " + closeCode
+    : error.name === "TimeoutError"
+    ? "超时"
+    : "连接或响应异常";
+  log(label + " · " + reason, {
+    kind: "error",
+    httpStatus,
+    closeCode,
+    durationMs: duration,
+  });
+}
+function status(text, kind = "") {
+  $("status").textContent = text;
+  $("status").className = kind;
+}
+function ring() {
+  if (!sound || !audio || audio.state !== "running") return;
+  const oscillator = audio.createOscillator(),
+    gain = audio.createGain(),
+    now = audio.currentTime;
+  oscillator.frequency.setValueAtTime(760, now);
+  oscillator.frequency.exponentialRampToValueAtTime(360, now + .052);
+  gain.gain.setValueAtTime(.15, now);
+  gain.gain.exponentialRampToValueAtTime(.0001, now + .09);
+  oscillator.connect(gain).connect(audio.destination);
+  oscillator.start();
+  oscillator.stop(now + .1);
+}
+document.addEventListener("pointerdown", () => {
+  if (sound && globalThis.AudioContext) {
+    audio ??= new AudioContext();
+    if (audio.state === "suspended") void audio.resume();
+  }
+});
+function soundIcon() {
+  icon("sound", sound ? "audio" : "mute");
+  $("sound").setAttribute("aria-label", sound ? "关闭声音" : "打开声音");
+  $("sound").setAttribute("aria-pressed", sound);
+}
+soundIcon();
+$("sound").onclick = () => {
+  sound = !sound;
+  preference("sound", sound ? "on" : "off");
+  soundIcon();
+};
+$("rules").onclick = () => $("help").showModal();
+for (const b of document.querySelectorAll(".close")) {
+  b.onclick = () => b.closest("dialog").close();
+}
+$("export").onclick = () =>
+  downloadLog(zone ? "BuckyOS" : "local", state?.revision, mode, appVersion);
+$("audience").onchange = () => $("did").hidden = $("audience").value === "open";
+
+async function refresh() {
+  const response = await fetch("/sso_refresh", {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (response.ok) token = (await response.json()).session_token;
+  return Boolean(response.ok && token);
+}
+async function api(path, data, signal, retry = true) {
+  const headers = { "x-gomoku": "1", "Content-Type": "application/json" };
+  if (player) headers["x-player"] = player;
+  if (token) headers.authorization = "Bearer " + token;
+  const res = await fetch(path, {
+    headers,
+    method: data === undefined ? "GET" : "POST",
+    body: JSON.stringify(data),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(23000)])
+      : AbortSignal.timeout(20000),
+    cache: "no-store",
+  });
+  if (res.status === 401 && zone && retry) {
+    refreshing ??= refresh().finally(() => refreshing = undefined);
+    if (await refreshing) {
+      log("会话已刷新，重试请求", { kind: "refresh" });
+      return api(path, data, signal, false);
+    }
+  }
+  const result = await res.json().catch(() => ({}));
+  if (
+    !res.ok || !(result.state || result.ticket || Array.isArray(result.rooms))
+  ) {
+    const err = new Error(result.error || `服务响应异常 (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return result;
+}
+
+function button(name, label, symbol, disabled = false) {
+  action = name;
+  $("action").hidden = false;
+  icon("action", symbol);
+  $("action").querySelector("span").textContent = label;
+  $("action").disabled = disabled;
+  $("action").classList.toggle("quiet", name === "resign" || name === "new");
+}
+function showGames({ rooms, canCreate }) {
+  if (!rooms.length && canCreate) return render();
+  $("seats").hidden = true;
+  $("action").hidden = true;
+  if (!rooms.length) {
+    heading("暂无进行中的对局", "其他对局请打开对应的邀请链接");
+    return;
+  }
+  heading("我的对局", "离开棋盘不会结束对局");
+  const games = $("games");
+  games.replaceChildren();
+  games.hidden = false;
+  for (const room of rooms) {
+    const link = el(games, "a");
+    link.href = "/room/" + room.id;
+    el(link, "i", "stone " + room.me);
+    const label = el(link, "span");
+    const side = room.me === "black" ? "执黑" : "执白";
+    const turn = room.waiting
+      ? "等待好友入座"
+      : room.turn === room.me
+      ? "轮到你了"
+      : "等待好友落子";
+    el(label, "b").textContent = side + " · " + turn;
+    const time = new Date(room.expires).toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    el(label, "small").textContent = `${room.count} 手 · ${time} 到期 · ${
+      room.id.slice(0, 6)
+    }`;
+    el(link, "strong").textContent = room.waiting ? "查看邀请" : "继续对局";
+  }
+  if (canCreate) button("new", "新建对局", "plus");
+}
+function render(pop = false) {
+  $("games").hidden = true;
+  $("seats").hidden = false;
+  $("target").hidden = !!state || !zone || !!pathId;
+  $("invite").hidden = !state?.invitation;
+  $("back").hidden = state
+    ? !!state.winner
+    : !($("games").childElementCount || pathId);
+  const mine = state?.me ?? (joining ? "white" : "black");
+  for (const color of ["black", "white"]) {
+    const self = color === mine;
+    $(color).querySelector("b").textContent = self
+      ? "我"
+      : (state && !state.waiting || joining)
+      ? "好友"
+      : "待入座";
+    $(color).classList.toggle("active", state?.turn === color);
+  }
+  if (!state) {
+    if (joining) {
+      heading("好友来邀", "接受邀请后，你将执白棋");
+      button("join", "接受邀请", "check");
+    } else {
+      heading("邀友对弈", "黑棋先手，先连五子者胜");
+      button("create", "创建邀请", "plus");
+    }
+    return;
+  }
+  const { moves, winner, line, resigned, waiting, turn, me, revision } = state;
+  const previous = moves.at(-1);
+  const detail = moves.length
+    ? `第 ${moves.length} 手 · ${moves.length % 2 ? "黑" : "白"}棋 ${
+      coord(previous)
+    }`
+    : "黑棋先手，点击交叉点落子";
+  $("roomInfo").textContent = `棋局 ${state.id.slice(0, 8)} · ${
+    me === "black" ? "执黑" : "执白"
+  } · 版本 ${revision} · ${new Date(state.expires).toLocaleString()} 到期`;
+  if (waiting) {
+    heading("等待好友入座", "把邀请链接发给一位好友");
+    $("invite").value = new URL(state.invitation, location.origin).href;
+    button("copy", "复制邀请链接", "link");
+  } else if (winner) {
+    heading(
+      winner === "draw" ? "和棋" : winner === me ? "你赢了" : "好友获胜",
+      resigned ? "认输结束 · 共 " + moves.length + " 手" : detail,
+    );
+    button(
+      "home",
+      me === "black" || !zone ? "再来一局" : "返回首页",
+      "restart",
+    );
+  } else {
+    heading(me === turn ? "轮到你了" : "等待好友落子", detail);
+    button("resign", "认输", "flag", !!pending || !connected);
+  }
+  const canMove = me === turn && !pending && connected;
+  $("cells").dataset.turn = turn || "";
+  const board = Array(225).fill("");
+  moves.forEach((p, i) => board[p] = i % 2 ? "white" : "black");
+  cells.forEach((cell, p) => {
+    const color = board[p];
+    cell.disabled = !!color || !canMove;
+    cell.className = color
+      ? (color + (line.includes(p) ? " win" : p === previous ? " last" : "") +
+        (pop && p === previous ? " pop" : ""))
+      : canMove
+      ? "vacant"
+      : "";
+    cell.setAttribute(
+      "aria-label",
+      coord(p) + (color === "black" ? " 黑棋" : color ? " 白棋" : ""),
+    );
+  });
+}
+function accept(
+  { state: next, source, error, trace, poll, notifyMs, sinceCommitMs, initial },
+) {
+  if (state && next.revision < state.revision) return;
+  const previous = state?.revision ?? openLog(next);
+  const moved = state && state.moves.length < next.moves.length;
+  const fresh = !state || state.revision !== next.revision;
+  const gap = previous === undefined
+    ? 0
+    : Math.max(0, next.revision - previous - 1);
+  const settled = pending && (next.revision > pending.revision || error);
+  const ack = settled && !error && next.revision === pending.revision + 1 &&
+    (!trace || trace.side === next.me && trace.action === pending.action);
+  const ackMs = ack ? elapsed(pending.t) : undefined;
+  const submittedAt = ack ? pending.at : undefined;
+  const timing = ack ? " · " + Math.round(ackMs) + " ms" : "";
+  if (settled) {
+    clearTimeout(submitTimer);
+    pending = null;
+  }
+  state = next;
+  if (moved) ring();
+  if (fresh || error || settled) {
+    const text = ({
+      http: "HTTP 长轮询",
+      ws: initial ? "WebSocket 首帧快照" : "WebSocket",
+      snapshot: "快照回查",
+      submit: "HTTP 提交",
+      join: "受邀入座",
+      create: "创建邀请",
+      "kevent+kmsg": "kevent + kmsg · 已确认",
+      kmsg: "kmsg 补读 · 已确认",
+      fallback: "通知超时 · HTTP 回查",
+    })[source] || source;
+    log(`v${next.revision} · ${text}${timing}${error ? " · 提交被拒绝" : ""}`, {
+      kind: error ? "rejected" : "update",
+      source,
+      initial,
+      gap,
+      submittedAt,
+      ackMs,
+      trace,
+      poll,
+      notifyMs,
+      sinceCommitMs,
+    });
+    status(
+      text + timing,
+      ["fallback", "kmsg"].includes(source) ? "warning" : "live",
+    );
+    message(error || "");
+    render(moved);
+  }
+  if (next.winner) disconnect();
+}
+function disconnect() {
+  epoch++;
+  abort?.abort();
+  if (activeSocket) {
+    activeSocket.close();
+    activeSocket = null;
+  }
+  clearTimeout(submitTimer);
+  connected = false;
+  pending = null;
+}
+function showMode() {
+  for (const button of channels) {
+    button.setAttribute("aria-pressed", button.dataset.mode === mode);
+  }
+  status(descriptions[mode]);
+}
+function choose(next) {
+  if (pending) return;
+  mode = next;
+  preference("transport", mode);
+  showMode();
+  const active = state && !state.winner;
+  log((active ? "切换至 " : "下局偏好 · ") + descriptions[mode], {
+    kind: active ? "switch" : "preference",
+  });
+  if (active) void connect();
+  else if (state?.winner) status("本局已结束，选择将在下一局生效");
+}
+for (const btn of channels) btn.onclick = () => choose(btn.dataset.mode);
+
+function socket(ticket, serial, start) {
+  return new Promise((_, reject) => {
+    const url = new URL(apiBase() + "/socket", location.origin);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = activeSocket = new WebSocket(url, ticket);
+    const timer = setTimeout(() => ws.close(), 6500);
+    let last = Date.now();
+    const heartbeat = setInterval(() => {
+      if (ws.readyState === 1) {
+        if (Date.now() - last > 44000) ws.close();
+        else ws.send("ping");
+      }
+    }, 18000);
+    ws.onmessage = (e) => {
+      if (serial !== epoch) return;
+      last = Date.now();
+      if (e.data === "pong") return;
+      clearTimeout(timer);
+      if (!connected) {
+        connected = true;
+        status("WebSocket 已连接", "live");
+        log("WebSocket 已连接", { kind: "ready", readyMs: elapsed(start) });
+        render();
+      }
+      accept(JSON.parse(e.data));
+    };
+    ws.onclose = (e) => {
+      clearTimeout(timer);
+      clearInterval(heartbeat);
+      const error = new Error("WebSocket 断开 (" + e.code + ")");
+      error.closeCode = e.code;
+      reject(error);
+    };
+  });
+}
+async function connect(retries = 0) {
+  disconnect();
+  const serial = epoch;
+  if (!state || state.winner) return;
+  abort = new AbortController();
+  const signal = abort.signal, start = performance.now();
+  status("连接中…");
+  render();
+  try {
+    if (mode === "ws") {
+      const { ticket } = await api(apiBase() + "/ticket", {}, signal);
+      if (serial !== epoch) return;
+      await socket(ticket, serial, start);
+    } else {
+      while (serial === epoch) {
+        const first = !connected;
+        const path = apiBase() + "?via=" + mode +
+          (first ? "" : "&after=" + state.revision);
+        const data = await api(path, undefined, signal);
+        if (serial !== epoch) return;
+        if (first) {
+          connected = true;
+          status(descriptions[mode] + " · 就绪", "live");
+          log(descriptions[mode] + " · 就绪", {
+            kind: "ready",
+            readyMs: elapsed(start),
+            poll: data.poll,
+          });
+          render();
+        }
+        retries = 0;
+        accept(data);
+      }
+    }
+  } catch (e) {
+    if (serial !== epoch) return;
+    connected = false;
+    render();
+    if ([401, 403, 404, 410].includes(e.status)) return failure(e);
+    logFailure("同步中断", e);
+    if (
+      navigator.onLine && mode !== "http" && (retries >= 1 || e.status === 503)
+    ) {
+      message(
+        mode === "ws"
+          ? "长连接不可用，已切至 HTTP"
+          : e.message + "，已切至 HTTP",
+      );
+      const from = mode;
+      mode = "http";
+      showMode();
+      log("回退至 HTTP 长轮询", { kind: "fallback", from });
+      return connect();
+    }
+    status("连接中断，正在重连…", "warning");
+    setTimeout(() => {
+      if (serial === epoch) void connect(retries + 1);
+    }, Math.min(5000, 700 * (retries + 1)));
+  }
+}
+async function submit(type, point) {
+  if (!state || !connected || pending || state.winner) return;
+  if (type === "move" && state.turn !== state.me) return;
+  const command = { type, point, revision: state.revision };
+  const serial = epoch;
+  pending = {
+    revision: state.revision,
+    action: type,
+    t: performance.now(),
+    at: new Date().toISOString(),
+  };
+  render();
+  submitTimer = setTimeout(() => {
+    if (serial === epoch) {
+      log("提交超时，重新读取棋局", {
+        kind: "timeout",
+        durationMs: elapsed(pending.t),
+      });
+      void connect();
+    }
+  }, 7500);
+  try {
+    if (mode === "ws") activeSocket.send(JSON.stringify(command));
+    else {
+      const data = await api(apiBase() + "/play", command);
+      if (serial === epoch) accept(data);
+    }
+  } catch (e) {
+    if (serial !== epoch) return;
+    message(e.message);
+    logFailure("提交失败", e, pending && elapsed(pending.t));
+    void connect();
+  }
+}
+
+function failure(error) {
+  disconnect();
+  message(error.message);
+  logFailure("无法进入棋局", error);
+  status("未连接", "warning");
+  $("target").hidden = true;
+  $("back").hidden = !pathId;
+  heading(
+    "暂时无法进入",
+    zone ? "受邀者请重新打开原邀请链接" : "请检查账号或邀请链接",
+  );
+  if (error.status === 401 && zone) button("login", "登录 BuckyOS", "arrow");
+  else button("reload", "重新加载", "restart");
+}
+$("giveUp").onclose = () => {
+  if ($("giveUp").returnValue === "resign") void submit("resign");
+};
+$("invite").onclick = () => $("invite").select();
+$("action").onclick = async () => {
+  message("");
+  if (action === "login") {
+    const login = new URL("https://sys." + zone + "/login");
+    login.searchParams.set("redirect_url", location.href);
+    location.assign(login);
+    return;
+  }
+  if (action === "reload") return location.reload();
+  if (action === "home") return location.assign("/");
+  if (action === "new") return render();
+  if (action === "resign") {
+    $("giveUp").returnValue = "";
+    $("giveUp").showModal();
+    return;
+  }
+  if (action === "copy") {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText($("invite").value);
+      } else {
+        $("invite").select();
+        if (!document.execCommand("copy")) throw new Error();
+      }
+      button("copy", "链接已复制", "check");
+      setTimeout(() => {
+        if (action === "copy") button("copy", "复制邀请链接", "link");
+      }, 2000);
+    } catch {
+      $("invite").select();
+      message("请手动复制选中的邀请链接");
+    }
+    return;
+  }
+  if (action !== "create" && action !== "join") return;
+  const directed = zone && $("audience").value === "directed";
+  const did = directed ? $("did").value.trim() : "";
+  if (directed && !did) {
+    $("did").focus();
+    return message("请填写好友 DID，或选择持链接登录");
+  }
+  $("action").disabled = true;
+  try {
+    const result = joining
+      ? await api("/api/rooms/" + pathId + "/join", { secret })
+      : await api("/api/rooms", { did });
+    history.replaceState(null, "", "/room/" + result.state.id);
+    joining = false;
+    accept(result);
+    void connect();
+  } catch (e) {
+    if (e.status === 401 || joining) failure(e);
+    else {
+      message(e.message);
+      $("action").disabled = false;
+      logFailure("创建邀请失败", e);
+    }
+  }
+};
+
+addEventListener("online", () => {
+  if (state && !state.winner) void connect();
+});
+addEventListener("pageshow", (e) => {
+  if (!e.persisted) return;
+  if (!state) return location.reload();
+  if (!state.winner) void connect();
+});
+addEventListener("pagehide", disconnect);
+showMode();
+try {
+  const config = await fetch("/api/config").then((r) => r.json());
+  zone = config.zone;
+  appVersion = config.version;
+  if (!zone) {
+    const key = "gomoku.player";
+    player = sessionStorage.getItem(key) ??
+      Array.from(
+        crypto.getRandomValues(new Uint8Array(24)),
+        (b) => b.toString(16).padStart(2, "0"),
+      ).join("");
+    sessionStorage.setItem(key, player);
+  }
+  $("platform").textContent = zone ? "BuckyOS" : "本地试弈";
+  $("environment").textContent = zone
+    ? "BuckyOS 应用 · " + zone
+    : "本地试弈 · 邀请不经过 BuckyOS 账号系统";
+  $("helpMode").textContent = zone
+    ? "通过 BuckyOS 资源分享邀请好友。指定 DID 时，仅受邀身份可以接受邀请。"
+    : "本地试弈使用当前标签页的临时身份。请在另一浏览器窗口或设备上接受邀请，刷新页面可继续对局。";
+  $("environment").textContent += " · v" + appVersion;
+  log(zone ? "BuckyOS 应用" : "本地试弈", { kind: "page", appVersion });
+  if (pathId && !zone && secret) {
+    joining = true;
+    render();
+  } else if (pathId) {
+    accept(await api("/api/rooms/" + pathId));
+    if (!state.winner) void connect();
+  } else showGames(await api("/api/rooms"));
+} catch (e) {
+  failure(e);
+}

@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { delay, players, serve } from "./support.ts";
+import { development } from "../dev.ts";
+import { Kernel } from "../app/kernel.ts";
+
+Deno.test("本机 NodeGateway 真实 kevent 唤醒和 kmsg 消费后才返回对局", async () => {
+  const options = development();
+  const server = serve(options);
+  try {
+    const { black, white, path, secret } = await players(server);
+    await black(path + "?via=kernel");
+    const times = [];
+    for (let i = 0; i < 10; i++) {
+      const waiting = i % 2 === 0 ? black : white;
+      const by = i % 2 === 0 ? white : black;
+      const response = waiting(path + "?via=kernel&after=" + i);
+      await delay(45);
+      const t = performance.now();
+      const submitted = !i
+        ? await by(path + "/join", { secret })
+        : await by(path + "/play", {
+          type: "move",
+          revision: i,
+          point: (i % 2 ? 105 : 120) + Math.floor((i - 1) / 2),
+        });
+      const update = await response;
+      assert.equal(update.state.revision, i + 1);
+      assert.equal(update.source, "kevent+kmsg");
+      if (i) {
+        assert.deepEqual(update.trace, submitted.trace);
+        assert.equal(update.trace.revision, update.state.revision);
+        assert.ok(
+          update.notifyMs >= 0 && update.poll.waitMs >= update.notifyMs,
+        );
+        assert.equal(submitted.notifyMs, undefined);
+      }
+      times.push(Math.round(performance.now() - t));
+    }
+    assert.equal((await white(path)).state.winner, "black");
+    console.log("从提交到另一端收到快照，ms", times);
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("本机 kmsg 在 kevent 发布丢失时补读并确认", async () => {
+  const api = "http://127.0.0.1:3180/kapi";
+  const kernel = new Kernel("gomoku.local", "gomokutest", api);
+  const original = globalThis.fetch;
+  try {
+    await kernel.start();
+    globalThis.fetch = (req, init) =>
+      String(req) === api + "/kevent/publish"
+        ? Promise.reject(Error("drop"))
+        : original(req, init);
+    assert.equal(await kernel.publish(), "kmsg");
+  } finally {
+    globalThis.fetch = original;
+    await kernel.close();
+  }
+});

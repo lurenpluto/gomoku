@@ -1,0 +1,499 @@
+import {
+  type Actor,
+  type Command,
+  create,
+  join,
+  play,
+  Problem,
+  type Room,
+  Rooms,
+  sameSecret,
+  seat,
+  view,
+} from "./game.ts";
+import { actor, callback, invite, type Platform } from "./platform.ts";
+import type { Notifications } from "./kernel.ts";
+import build from "./sdk/gomoku-build.json" with { type: "json" };
+
+type Options =
+  & { rooms: Rooms; kernel: Notifications }
+  & (
+    { platform: Platform; developer?: never } | {
+      platform: null;
+      developer: (r: Request) => Actor;
+    }
+  );
+type Wake = { source: string; revision?: number };
+type Waiter = {
+  kernel: boolean;
+  finish: (source: string, revision?: number) => void;
+};
+type ResumeWindow = {
+  count: number;
+  firstAfterMs: number;
+  handlerMs: number;
+  concurrent: boolean;
+};
+type Check = { id: string; start: number; window?: ResumeWindow };
+type Verification = { authMs: number; resumeWindow?: ResumeWindow };
+type MoveTrace = Verification & {
+  traceId: string;
+  revision: number;
+  side: "black" | "white";
+  transport: "http" | "ws";
+  action: Command["type"];
+  receivedAt: string;
+  commitMs: number;
+  serverMs: number;
+};
+const ms = (duration: number) => Math.round(duration * 100) / 100;
+type Player = { identity: Actor; auth: () => Promise<Actor>; room: string };
+const files: Record<string, string> = {
+  "index.html": "text/html;charset=utf-8",
+  "game.js": "text/javascript;charset=utf-8",
+  "diagnostics.js": "text/javascript;charset=utf-8",
+  "game.css": "text/css;charset=utf-8",
+  "icon.svg": "image/svg+xml",
+  "landscape.svg": "image/svg+xml",
+  "grain.svg": "image/svg+xml",
+};
+const headers = {
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+};
+const reply = (obj: unknown, status = 200) =>
+  Response.json(obj, { status, headers });
+
+async function body(req: Request) {
+  if (
+    !req.headers.get("content-type")?.toLowerCase().startsWith(
+      "application/json",
+    )
+  ) throw new Problem(415, "需要 JSON");
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.body ?? []) {
+    size += chunk.length;
+    if (size > 8192) throw new Problem(413, "请求过长");
+    chunks.push(chunk);
+  }
+  const data = await new Response(new Blob(chunks)).json().catch(() => null);
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Problem(400, "请求格式无效");
+  }
+  return data;
+}
+
+function wait(list: Set<Waiter>, kernel: boolean, signal: AbortSignal) {
+  return new Promise<Wake>((resolve) => {
+    const abort = () => finish("abort");
+    function finish(source: string, revision?: number) {
+      signal.removeEventListener("abort", abort);
+      clearTimeout(timer);
+      list.delete(entry);
+      resolve({ source, revision });
+    }
+    const timer = setTimeout(() => finish("timeout"), kernel ? 6000 : 15000);
+    const entry = { kernel, finish };
+    list.add(entry);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+}
+
+export function makeApp(options: Options) {
+  const { rooms, kernel, platform } = options;
+  const waiters = new Map<string, Set<Waiter>>();
+  const tickets = new Map<string, Player & { until: number }>();
+  const sockets = new Map<WebSocket, Player>();
+  const latest = new Map<string, { trace: MoveTrace; committed: number }>();
+  const checks = new Set<Check>();
+  const purge = setInterval(() => {
+    for (const [id, move] of latest) {
+      if (performance.now() - move.committed > 600000) latest.delete(id);
+    }
+    const now = Date.now();
+    for (const [key, ticket] of tickets) {
+      if (ticket.until <= now) tickets.delete(key);
+    }
+    rooms.purge();
+  }, 60000);
+
+  async function verify(id: string, auth: Player["auth"]) {
+    const check: Check = {
+      id,
+      start: performance.now(),
+    };
+    if (platform && id) checks.add(check);
+    try {
+      const identity = await auth();
+      const verification: Verification = {
+        authMs: ms(performance.now() - check.start),
+        resumeWindow: identity.share ? check.window : undefined,
+      };
+      return { identity, verification };
+    } finally {
+      checks.delete(check);
+    }
+  }
+
+  function observeResume(id: string, start: number) {
+    const matches = [...checks].filter((c) => c.id === id && c.start <= start);
+    const handlerMs = ms(performance.now() - start);
+    for (const check of matches) {
+      const sample = check.window ??= {
+        count: 0,
+        firstAfterMs: ms(start - check.start),
+        handlerMs,
+        concurrent: false,
+      };
+      sample.count++;
+      sample.concurrent ||= matches.length > 1;
+    }
+  }
+
+  function diagnostics(room: Room, live: boolean) {
+    const entry = latest.get(room.id);
+    if (!entry || entry.trace.revision !== room.revision) return {};
+    const sinceCommitMs = ms(performance.now() - entry.committed);
+    return {
+      trace: entry.trace,
+      notifyMs: live ? sinceCommitMs : undefined,
+      sinceCommitMs: live ? undefined : sinceCommitMs,
+    };
+  }
+
+  function send(
+    socket: WebSocket,
+    room: Room,
+    player: Player,
+    error?: string,
+    initial = false,
+  ) {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          state: view(room, player.identity),
+          source: "ws",
+          error,
+          initial: initial || undefined,
+          ...(!error && !initial && diagnostics(room, true)),
+        }),
+      );
+    }
+  }
+  function changed(room: Room) {
+    for (const [socket, player] of sockets) {
+      if (player.room === room.id) send(socket, room, player);
+    }
+    const list = waiters.get(room.id);
+    if (!list?.size) return;
+    const waiting = [...list];
+    for (const item of waiting) {
+      if (!item.kernel) item.finish("http", room.revision);
+    }
+    if (waiting.some((item) => item.kernel)) {
+      void kernel.publish().catch(() => "fallback").then((source) => {
+        for (const item of waiting) {
+          if (item.kernel) item.finish(source, room.revision);
+        }
+      });
+    }
+  }
+  function command(
+    id: string,
+    identity: Actor,
+    input: Command,
+    transport: MoveTrace["transport"],
+    verification: Verification,
+    start: number,
+  ) {
+    const commitStart = performance.now();
+    const room = rooms.get(id);
+    if (identity.expires && identity.expires <= Date.now()) {
+      throw new Problem(401, "请刷新登录");
+    }
+    play(room, identity, input);
+    rooms.put(room);
+    const committed = performance.now();
+    const trace: MoveTrace = {
+      traceId: crypto.randomUUID(),
+      revision: room.revision,
+      side: seat(room, identity),
+      action: input.type,
+      transport,
+      receivedAt: new Date(performance.timeOrigin + start).toISOString(),
+      ...verification,
+      commitMs: ms(committed - commitStart),
+      serverMs: ms(committed - start),
+    };
+    latest.set(id, { committed, trace });
+    changed(room);
+    return room;
+  }
+
+  function socketFor(req: Request, id: string) {
+    const key = req.headers.get("sec-websocket-protocol") ?? "";
+    const player = tickets.get(key);
+    if (
+      !player || player.room !== id || player.until <= Date.now() ||
+      req.headers.get("upgrade")?.toLowerCase() !== "websocket"
+    ) {
+      throw new Problem(403, "连接凭证已失效");
+    }
+    tickets.delete(key);
+    const room = rooms.get(id);
+    if (player.identity.expires && player.identity.expires <= Date.now()) {
+      throw new Problem(401, "请刷新登录");
+    }
+    const { socket, response } = Deno.upgradeWebSocket(req, {
+      protocol: key,
+      idleTimeout: 60,
+    });
+    const expires = Math.min(room.expires, player.identity.expires ?? Infinity);
+    const timer = setTimeout(
+      () => socket.close(4001, "expired"),
+      Math.max(0, expires - Date.now()),
+    );
+    socket.onopen = () => {
+      sockets.set(socket, player);
+      try {
+        send(socket, rooms.get(id), player, undefined, true);
+      } catch {
+        socket.close(4001, "expired");
+      }
+    };
+    socket.onclose = () => {
+      sockets.delete(socket);
+      clearTimeout(timer);
+    };
+    socket.onmessage = async (event) => {
+      if (typeof event.data !== "string" || event.data.length > 512) {
+        return socket.close(1009);
+      }
+      if (event.data === "ping") {
+        socket.send("pong");
+        return;
+      }
+      try {
+        const start = performance.now();
+        const { identity, verification } = await verify(id, player.auth);
+        if (socket.readyState === WebSocket.OPEN) {
+          command(
+            id,
+            identity,
+            JSON.parse(event.data),
+            "ws",
+            verification,
+            start,
+          );
+        }
+      } catch (e) {
+        if (e instanceof Problem && [400, 409].includes(e.status)) {
+          send(socket, rooms.get(id), player, e.message);
+        } else if (socket.readyState === WebSocket.OPEN) {
+          socket.close(4001, "reconnect");
+        }
+      }
+    };
+    return response;
+  }
+
+  async function handle(req: Request) {
+    const start = performance.now();
+    const url = new URL(req.url);
+    const path = url.pathname;
+    const get = req.method === "GET";
+    const post = req.method === "POST";
+    if (get) {
+      const file = path === "/" || /^\/room\/[a-f0-9-]{36}$/.test(path)
+        ? "index.html"
+        : path.slice(1);
+      if (Object.hasOwn(files, file)) {
+        return new Response(
+          await Deno.readFile(new URL("./web/" + file, import.meta.url)),
+          {
+            headers: {
+              ...headers,
+              "content-type": files[file],
+              "content-security-policy":
+                "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'",
+            },
+          },
+        );
+      }
+      if (path === "/api/config") {
+        return reply({ zone: platform?.zone ?? null, version: build.version });
+      }
+    }
+    if (
+      platform && post && path === "/sdk/appservice/resource-share/callback"
+    ) {
+      const input = await body(req);
+      const result = callback(platform, rooms, input, changed);
+      if (input.operation === "resume" && result.ok) {
+        observeResume(input.resource_id, start);
+      }
+      return reply(result);
+    }
+    const match =
+      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play))?$/.exec(
+        path,
+      );
+    const id = match?.[1] ?? "";
+    const action = match?.[2];
+    if (get && action === "socket") return socketFor(req, id);
+    if (!match && path !== "/api/rooms") throw new Problem(404, "找不到资源");
+    if (req.headers.get("x-gomoku") !== "1") throw new Problem(403, "请求无效");
+    const auth = async () =>
+      platform ? await actor(req, platform) : options.developer(req);
+    const { identity, verification } = await verify(id, auth);
+    if (!match && get) {
+      return reply({
+        canCreate: identity.owner,
+        rooms: rooms.active(identity),
+      });
+    }
+    if (!match && post) {
+      if (!identity.owner) throw new Problem(403, "只有安装账号可以创建对局");
+      const { did = "" } = await body(req);
+      if (typeof did !== "string") throw new Problem(400, "无效的 DID");
+      let room = create(identity.id);
+      if (platform) room = await invite(platform, rooms, room, did.trim());
+      else {
+        if (did) throw new Problem(400, "本地试弈不支持 DID");
+        room.invitation = `/room/${room.id}#invite=${room.secret}`;
+        rooms.put(room);
+      }
+      return reply({ state: view(room, identity), source: "create" }, 201);
+    }
+    if (!match) throw new Problem(405, "请求方式错误");
+    if (post && action === "join" && !platform) {
+      const { secret } = await body(req);
+      const room = rooms.get(id);
+      if (!sameSecret(room.secret, secret)) {
+        throw new Problem(403, "邀请链接无效");
+      }
+      if (join(room, identity.id)) {
+        rooms.put(room);
+        changed(room);
+      }
+      return reply({ state: view(room, identity), source: "join" });
+    }
+    seat(rooms.get(id), identity);
+    if (post && action === "ticket") {
+      const ticket = "gomoku." + crypto.randomUUID();
+      tickets.set(ticket, {
+        room: id,
+        identity,
+        auth,
+        until: Date.now() + 15000,
+      });
+      return reply({ ticket });
+    }
+    if (post && action === "play") {
+      const room = command(
+        id,
+        identity,
+        await body(req),
+        "http",
+        verification,
+        start,
+      );
+      return reply({
+        state: view(room, identity),
+        source: "submit",
+        trace: latest.get(id)?.trace,
+      });
+    }
+    if (!action && get) {
+      const useKernel = url.searchParams.get("via") === "kernel";
+      if (useKernel) {
+        try {
+          await kernel.start();
+        } catch {
+          throw new Problem(
+            503,
+            "内核通道不可用，检查 NodeGateway、kevent 和 kmsg",
+          );
+        }
+      }
+      const current = rooms.get(id);
+      let source = "snapshot";
+      let waitMs: number | undefined;
+      let wakeRevision: number | undefined;
+      if (
+        url.searchParams.get("after") === String(current.revision) &&
+        !current.winner
+      ) {
+        const list = waiters.get(id) ?? new Set<Waiter>();
+        waiters.set(id, list);
+        const waiting = performance.now();
+        const wake = await wait(list, useKernel, req.signal);
+        source = wake.source;
+        wakeRevision = wake.revision;
+        waitMs = ms(performance.now() - waiting);
+        if (!list.size) waiters.delete(id);
+        if (identity.expires && Date.now() >= identity.expires) {
+          throw new Problem(401, "请刷新登录");
+        }
+      }
+      const room = rooms.get(id);
+      if (source === "timeout" && room.revision !== current.revision) {
+        source = "fallback";
+      }
+      if (wakeRevision !== undefined && wakeRevision !== room.revision) {
+        source = "snapshot";
+      }
+      const advanced = url.searchParams.has("after") &&
+        url.searchParams.get("after") !== String(room.revision);
+      return reply({
+        state: view(room, identity),
+        source,
+        poll: { ...verification, waitMs },
+        ...(advanced && diagnostics(room, wakeRevision === room.revision)),
+      });
+    }
+    throw new Problem(405, "请求方式错误");
+  }
+
+  return {
+    async fetch(req: Request) {
+      try {
+        return await handle(req);
+      } catch (e) {
+        if (e instanceof Problem) {
+          return reply({ ok: false, error: e.message }, e.status);
+        }
+        console.warn("对局请求异常", e instanceof Error ? e.name : "unknown");
+        return reply({ ok: false, error: "对局服务暂时不可用" }, 500);
+      }
+    },
+    async close() {
+      clearInterval(purge);
+      for (const socket of sockets.keys()) socket.close(1001);
+      for (const list of waiters.values()) {
+        for (const waiter of list) waiter.finish("abort");
+      }
+      await kernel.close();
+      rooms.close();
+    },
+  };
+}
+
+export function listen(options: Options, hostname: string, port: number) {
+  const app = makeApp(options);
+  const server = Deno.serve({ hostname, port }, app.fetch);
+  let stopping = false;
+  async function stop() {
+    if (stopping) return;
+    stopping = true;
+    const drain = server.shutdown();
+    await app.close();
+    await drain;
+  }
+  Deno.addSignalListener("SIGINT", stop);
+  Deno.addSignalListener("SIGTERM", stop);
+  return server;
+}

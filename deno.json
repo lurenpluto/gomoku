@@ -1,0 +1,5 @@
+{
+  "lock": false,
+  "exclude": ["app/sdk", "dapp_dist", "test-results", ".local"],
+  "fmt": { "lineWidth": 104 }
+}
