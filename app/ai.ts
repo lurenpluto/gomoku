@@ -1,14 +1,23 @@
 import { createHash } from "node:crypto";
 import type { buckyos } from "./sdk.ts";
 import type { Room } from "./game.ts";
+import { modelInfo } from "./models.ts";
 
-export type Chat = ReturnType<typeof buckyos.getAiccClient>["helperLlmChat"];
+type Client = ReturnType<typeof buckyos.getAiccClient>;
+export type Chat = (
+  request: Parameters<
+    Client["helperLlmChat"] | Client["chatCompletionsCreate"]
+  >[0],
+) => ReturnType<Client["helperLlmChat"]>;
 const intentions = ["进攻", "防守", "连接", "牵制", "布局"];
 export type Decision = {
   source: "aicc" | "tactic" | "local" | "fallback";
   reason?: string;
   callMs?: number;
   model?: string;
+  providerTag?: string;
+  requested?: string;
+  requestedProvider?: string;
   inputTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -56,12 +65,18 @@ export function shortlist(moves: number[]) {
   };
 }
 
-function request(room: Room, choices: number[]): Parameters<Chat>[0] {
+function request(
+  room: Room,
+  choices: number[],
+  exact?: string,
+): Parameters<Chat>[0] {
   return {
-    logical_model: "llm.chat",
+    ...(exact ? { exact_model: exact, web_search: false } : {
+      logical_model: "llm.chat",
+      requirements: { json_schema: true },
+      disable: { web_search: true },
+    }),
     execution_mode: "immediate",
-    requirements: { json_schema: true },
-    disable: { web_search: true },
     idempotency_key: createHash("sha256").update(
       "gomoku:" + room.id + ":" + room.revision,
     ).digest("hex"),
@@ -122,8 +137,13 @@ const knownErrors = new Set([
 ]);
 
 function reason(error: unknown) {
-  const e = error as { code?: string; data?: { code?: string } };
+  type Failure = { code?: string; details?: { reason?: string } };
+  const e = error as Failure & { data?: Failure };
   const code = e?.data?.code ?? e?.code;
+  if (
+    code === "resource_not_permitted" &&
+    (e?.data?.details ?? e?.details)?.reason === "unpriced"
+  ) return "unpriced";
   return code && knownErrors.has(code) ? code : "rpc_error";
 }
 
@@ -140,11 +160,12 @@ async function ask(
   chat: Chat,
   choices: number[],
   start: number,
+  exact?: string,
 ): Promise<Choice> {
   const point = choices[0];
   const ai: Decision = { source: "fallback" };
   try {
-    const result = await chat(request(room, choices));
+    const result = await chat(request(room, choices, exact));
     const usage = result.usage;
     ai.inputTokens = count(usage?.input_tokens);
     ai.outputTokens = count(usage?.output_tokens);
@@ -153,11 +174,7 @@ async function ask(
       (ai.inputTokens !== undefined && ai.outputTokens !== undefined
         ? ai.inputTokens + ai.outputTokens
         : undefined);
-    const model = result.route_trace?.final_model?.split("@")[0];
-    if (
-      model && /^[a-zA-Z0-9._/-]+(?::[a-zA-Z0-9._-]+)?$/.test(model) &&
-      model.length <= 96
-    ) ai.model = model;
+    Object.assign(ai, modelInfo(result.route_trace?.final_model));
     if (result.status !== "succeeded") {
       ai.reason = result.status === "running"
         ? "running"
@@ -198,6 +215,7 @@ export async function decide(
   signal?: AbortSignal,
   timeoutMs = 15000,
   onLate?: (answer: Choice) => void,
+  exact?: string,
 ): Promise<Choice> {
   const { choices, tactic } = shortlist(room.moves);
   const point = choices[0];
@@ -212,9 +230,15 @@ export async function decide(
     ? undefined
     : setTimeout(() => interrupted.resolve("timeout"), timeoutMs);
   try {
-    const pending = ask(room, chat, choices, start);
+    const target = modelInfo(exact);
+    const selection = target &&
+      { requested: target.model, requestedProvider: target.providerTag };
+    const pending = ask(room, chat, choices, start, exact);
     const result = await Promise.race([pending, interrupted.promise]);
-    if (typeof result !== "string") return result;
+    if (typeof result !== "string") {
+      Object.assign(result.ai, selection);
+      return result;
+    }
     if (result === "timeout" && onLate) {
       void pending.then(onLate).catch(() =>
         console.warn("迟到的 AI 用量未保存")
@@ -224,6 +248,7 @@ export async function decide(
       point,
       ai: {
         source: "fallback",
+        ...selection,
         reason: result,
         callMs: Math.round((performance.now() - start) * 100) / 100,
       },

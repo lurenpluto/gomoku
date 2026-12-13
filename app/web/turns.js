@@ -170,9 +170,14 @@ function renderReport() {
   }
   step("规则筛选", "检查五连与防守，保留 " + choices.length + " 个候选点");
   if (called) {
+    const requested = entry.requested ?? ai?.requested;
     step(
-      "AICC · llm.chat",
-      outcome?.model ?? (pending ? "正在等待模型返回" : "未收到模型名称"),
+      requested ? "指定模型 · " + requested : "AICC · llm.chat",
+      outcome?.model
+        ? "实际 · " + outcome.model
+        : pending
+        ? "正在等待模型返回"
+        : "未收到模型名称",
       pending,
     );
   }
@@ -254,6 +259,7 @@ export function refreshAnalysis() {
       entries.push({
         ply: state.moves.length + 1,
         pending: true,
+        requested: analysis.current.requested,
         choices: analysis.current.choices,
       });
     }

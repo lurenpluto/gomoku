@@ -118,6 +118,7 @@ export function aiLabel(ai) {
     credit_insufficient: "余额不足",
     budget_exceeded: "超出预算",
     resource_not_permitted: "模型未授权",
+    unpriced: "模型尚未定价",
     policy_denied: "策略拒绝",
   }[ai.reason] || "调用失败";
   return why + "，本地接管" + time;
@@ -187,7 +188,14 @@ function inspect(item, button) {
     const ai = trace.ai;
     notes.unshift(aiLabel(ai));
     const reply = ai.late ?? ai;
-    if (reply.model) notes.push(reply.model);
+    if (ai.requested && ai.requested !== reply.model) {
+      notes.push("指定 " + ai.requested);
+    }
+    if (reply.model) {
+      notes.push(
+        (ai.requested === reply.model ? "指定 " : "实际 ") + reply.model,
+      );
+    }
     if (ai.late) notes.push("迟到回复 " + reply.callMs + " ms，未采用");
     if (ai.source === "fallback") notes.push(ai.reason);
     if (Number.isFinite(ai.callMs)) {

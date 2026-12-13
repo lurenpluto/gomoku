@@ -388,6 +388,34 @@ try {
     "不设限制",
   ]);
   await ai.selectOption("#aiWait", "45000");
+  await ai.waitForFunction(() =>
+    document.querySelector("#aiModel").options.length === 3
+  );
+  assert.equal(await ai.inputValue("#aiModel"), "");
+  assert.equal(await ai.isDisabled("#aiEffort"), true);
+  await ai.selectOption("#aiModel", { label: "local/stone-7b · ollama" });
+  assert.equal(await ai.isDisabled("#aiEffort"), true);
+  await ai.selectOption("#aiModel", { label: "test-model · openai" });
+  assert.deepEqual(await ai.locator("#aiEffort option").allTextContents(), [
+    "低",
+    "中",
+  ]);
+  assert.equal(await ai.locator("#aiEffort option:checked").innerText(), "中");
+  await ai.route(
+    "**/api/rooms/models",
+    (route) => route.fulfill({ status: 503, json: { error: "no models" } }),
+    { times: 1 },
+  );
+  await ai.click("#refreshModels");
+  await ai.locator("#modelHint").getByText(/无法读取/).waitFor();
+  assert.equal(await ai.inputValue("#aiModel"), "missing");
+  await ai.click("#refreshModels");
+  await ai.locator("#modelHint").getByText(/可切换/).waitFor();
+  assert.equal(await ai.locator("#aiEffort option:checked").innerText(), "中");
+  await ai.selectOption("#aiModel", "");
+  await ai.click("#compareModels");
+  await ai.getByText(/暂无模型调用记录/).waitFor();
+  await ai.click("#modelReport .close");
   await ai.click("#telemetry .close");
   await ai.click("#showAI");
   await ai.locator("#analysisStatus").getByText(/落下第一枚/).waitFor();
@@ -423,6 +451,9 @@ try {
       await ai.click("#hideAI");
       await ai.click("#diagnostic");
       await ai.selectOption("#aiWait", "0");
+      await ai.selectOption("#aiModel", { label: "test-model · openai" });
+      await ai.selectOption("#aiEffort", { label: "低" });
+      await ai.screenshot({ path: "test-results/model-settings.png" });
       await ai.click("#telemetry .close");
       await ai.click("#back");
       await ai.getByRole("link", { name: /系统 AI.*继续对局/ }).click();
@@ -445,6 +476,7 @@ try {
   assert.match(await ai.innerText("#steps"), /接管/);
   await ai.click("#nextAI");
   assert.match(await ai.innerText("#latestAI"), /第 6 手/);
+  assert.match(await ai.innerText("#steps"), /指定模型.*reasoning-low/);
   await ai.screenshot({
     path: "test-results/ai-detail-mobile.png",
     fullPage: true,
@@ -456,7 +488,26 @@ try {
   await ai.click("#diagnostic");
   await ai.locator("#telemetry").evaluate((d) => d.scrollTop = 0);
   assert.equal(await ai.inputValue("#aiWait"), "0");
+  assert.equal(await ai.locator("#aiEffort option:checked").innerText(), "低");
   await ai.screenshot({ path: "test-results/settings-mobile.png" });
+  await ai.click("#compareModels");
+  await ai.locator("#modelRows article").nth(2).waitFor();
+  assert.match(await ai.innerText("#statsStatus"), /1 局 · 3 次模型调用/);
+  assert.match(await ai.innerText("#modelRows"), /未确认实际模型/);
+  assert.match(
+    await ai.innerText("#modelRows .unconfirmed"),
+    /额度已用尽 1 次/,
+  );
+  assert.doesNotMatch(await ai.innerText("#modelRows"), /private/);
+  await ai.click("#allGames");
+  await ai.locator("#modelRows article").nth(2).waitFor();
+  assert.ok(
+    await ai.locator("#modelReport").evaluate((d) =>
+      d.scrollWidth <= d.clientWidth
+    ),
+  );
+  await ai.screenshot({ path: "test-results/model-comparison-mobile.png" });
+  await ai.click("#modelReport .close");
   const log = await exportLog(ai);
   const decisions = log.events.filter((e) => e.trace?.ai).reverse();
   const report = compareAI({ ...log, events: [...log.events, decisions[0]] });
@@ -465,7 +516,10 @@ try {
   assert.equal(report.selected, 2);
   assert.equal(report.reported, 2);
   assert.equal(report.tokens, 256);
-  assert.equal(report.rows.length, 2);
+  assert.equal(report.rows.length, 3);
+  assert.equal(decisions[0].trace.ai.requested, undefined);
+  assert.equal(decisions[1].trace.ai.requested, "test-model:reasoning-low");
+  assert.equal(decisions[2].trace.ai.model, "test-model:reasoning-low");
   writeFileSync("test-results/ai-simulated.json", JSON.stringify(log, null, 2));
   assert.deepEqual(decisions.map((e) => e.source), [
     "ws",
@@ -492,6 +546,7 @@ try {
     ),
   );
   await ai.screenshot({ path: "test-results/ai-diagnostics.png" });
+  await ai.selectOption("#aiModel", { label: "local/stone-7b · ollama" });
   await ai.selectOption("#aiWait", "15000");
   await ai.click("#telemetry .close");
   await ai.setViewportSize({ width: 1366, height: 820 });
@@ -520,6 +575,18 @@ try {
   );
   assert.equal(compareAI(lateLog).tokens, 384);
   assert.equal(compareAI(lateLog).selected, 2);
+  assert.equal(late.requested, "local/stone-7b");
+  assert.equal(late.late.model, late.requested);
+  await ai.click("#compareModels");
+  await ai.locator("#modelRows article").nth(3).waitFor();
+  const delayed = ai.locator("#modelRows article").filter({
+    hasText: "local/stone-7b",
+  });
+  assert.match(await delayed.innerText(), /超时 1 次 · 迟到 1 次/);
+  await delayed.locator("summary").click();
+  await ai.locator("#modelReport").evaluate((d) => d.scrollTop = 0);
+  await ai.screenshot({ path: "test-results/model-comparison.png" });
+  await ai.click("#modelReport .close");
   await ai.click("#telemetry .close");
   await ai.click("#action");
   await ai.locator("button[value=resign]").click();
@@ -530,7 +597,7 @@ try {
   );
   await ai.close();
   console.log(
-    "模拟 AICC 桌面与手机对战、三通道、找回、额度回退、Token 统计与脱敏导出 ✓",
+    "模拟 AICC 桌面与手机对战、三通道、找回、指定模型与等级、对比、额度回退、Token 统计与脱敏导出 ✓",
   );
   assert.deepEqual(errors, []);
 } finally {

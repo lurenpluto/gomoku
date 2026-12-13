@@ -2,6 +2,39 @@
 
 2026-12-13（北京时间），`192.168.100.233`，Gomoku 0.1.0。运行节点分发清单为 BuckyOS 0.7.0，CLI / SDK 0.7.223，Deno 2.9.2。对照仓库 `/home/bucky/work/buckyos` 的 `2da9d484c`，运行节点构建标识以 `ae3307d7` 开头，两者版本可能不同。`check.py` 报告已激活且核心服务可达，同时对部分端口的监听进程归属及近期 scheduler PID 变化给出警告。本次未重启服务。
 
+## 0.4.0 模型选择与实战对比
+
+2026-12-14（北京时间），本机 BuckyOS 0.7.0，SDK 0.7.223，平台源码对照 `2da9d484c`。以下区分 OOD 真实调用、仓库源码、安装版 SDK 及模拟测试。源码与节点构建标识不同，模拟数据不能用来比较真实模型性能。
+
+### BuckyOS 接入发现和建议
+
+| 主题 | 证据与影响 | 本次处理 | 给 BuckyOS 的建议 |
+|---|---|---|---|
+| 模型可见性和调用资格 | **源码确认，真机待复现。** `models.list(view=use)` 在受限访问时按 `allows_model` 筛选。可见但未定价且调用者需要付费的模型仍可能出现，直接调用会因 `unpriced` 被拒绝。管理视图区分 `accessible` 和 `usable`。 | 过滤显式不可见、不可用、`credit_price.state=unpriced` 及不支持 `llm` 和 JSON Schema 的条目。保留免费模型。调用时仍遵守 AICC 的权限和额度判断。 | 在普通视图也提供 `usable` 和简短原因，或增加仅返回可调用模型的过滤条件。补充未定价、免费及已定价三种策略的应用身份测试。 |
+| Web SDK 模型目录 | **已安装 SDK 确认。** `listModels` 返回 `Promise<JsonValue>`，请求仅有 `view` 参数。服务还会返回目录、逻辑定义和匹配规则。第三方应用为少量选项需要解析整份返回值。 | 只从 `models` 数组读白名单字段。每次刷新合并并发查询，手选时由服务端核对标识。加载失败可继续跟随系统。 | 增加带类型的轻量目录，支持按 API 类型、能力和可用性筛选，返回目录版本以便缓存。 |
+| 推理级别与精确模型 | **源码及 SDK 确认，已模拟验证。** `helperLlmChat` 使用逻辑用途，直接调用使用 `chatCompletionsCreate` 的 `exact_model`。级别来自变体，同一名称可能来自不同服务。由客户端拼接档位可能指定不存在的模型。 | 沿用系统选择器识别的推理档位，用目录原值调用，未识别的变体按独立模型展示。按响应 `route_trace.final_model` 统计，缺失时把请求单列。 | SDK 提供按服务和模型分组的变体列表、默认级别、显示名与精确标识。文档提供 AppService 从用途切换到精确调用的完整示例。 |
+| 停止等待与继续计量 | **OOD 旧局实测。** 15 秒后本地接管的 6 次调用仍消耗 11,120 Token。当前 immediate 调用返回前，应用没有从响应拿到供 `cancel(taskId)` 使用的任务号。 | 每手只请求一次。游戏超时后不改棋，单独保存迟到用量。认输和退出不会保证上游停止计费。 | 给即时请求提供可取消的句柄或可按幂等键查询的任务状态，明确取消成功、上游仍在处理以及最终用量的含义。 |
+| 输出上限与推理用量 | **OOD 旧局实测，原因待定位。** 0.3.0 的第 12 手请求 `max_output_tokens=192`，AICC 返回输出 994，其中推理 973，正常结束。当前证据不足以确认由哪一层改变了限制。 | 严格区分输入、输出、推理和总量，平均用量按有报告的样本计算。 | 文档列明各驱动的上限含义，诊断接口回报上游生效值和调整原因，便于核对参数与账单。 |
+
+**核对入口**（相对 BuckyOS 仓库根目录）
+
+- `src/frame/aicc/src/service/management.rs` 的 `handle_list_models`、`filter_models_value`、`mark_model_access`，以及 `src/frame/aicc/src/service/mod.rs` 的 `model_views()` 序列化。
+- `src/frame/aicc/src/policy/mod.rs` 的 `allows_model` 和 `usable_model`、`src/frame/aicc/src/service/inference.rs` 的 `is_unpriced` 校验、`src/kernel/buckyos-api/src/aicc_quota.rs` 的 `CreditPriceState`。
+- `src/kernel/buckyos-api/src/aicc_client.rs` 的 `LlmChatHelperRequest` 和 `LlmChatInvokeRequest`，`src/frame/desktop/src/app/ai-center/datamodel/usecases.ts` 的 `modelChoices`。五子棋运行 `node prepare.mjs` 后可核对 `.local/types/aicc_client.d.ts` 的 `AiccClient`、`ListModelsRequest` 和 `RouteTrace`。
+
+### 本次验证
+
+- 只读使用 0.3.0 上一盘的逐手决策验证新统计，得到 8 次调用、8 次采用、1 手规则防守、白棋 1 负、7,886 Token。应用平均 11.703 秒，中位 11.260 秒，最慢 24.138 秒。先前对照表使用 AICC 服务日志的耗时，两个口径相差约 39 毫秒。
+- 22 项服务端测试、2 项真实 NodeGateway 测试、13 项模拟部署测试、桌面与手机浏览器验证通过。覆盖目录筛选、无效标识、刷新、回局、白棋返回的实际模型变化、不同服务和推理档位、拒绝、超时、迟到、跨局统计及过期隔离。
+- 安装包解包后以真实 SDK 调用模拟 kRPC，核对 `models.list`、`helper.llm_chat` 和 `chat.completions.create`。未增加系统权限、依赖或 SQLite 表列。逐手决策 JSON 新增可选的 `requested`、`requestedProvider`、`providerTag`。只记录模型名称及服务短摘要。旧记录没有服务编号，按独立组展示。
+
+### 真实 OOD 待测
+
+1. 安装 0.4.0 后以安装账号打开设置，核对可选模型、推理级别和服务编号。记录缺项时也检查服务的 JSON Schema 能力、价格状态和应用权限。
+2. 先走「跟随系统」，再在同一盘手动切换可用档位，核对 AI 详情中的指定与实际模型、响应时间、采用情况和 Token。对照真实日志时按照棋局版本、幂等键、任务及追踪编号匹配。
+3. 比较棋力时每局只用一个模型，统一等待上限、开局和对手策略。建议先控制在 45 秒，同一模型各测低、中两档。控时对比采用相同阶段的样本，分开统计本地接管和规则手。
+4. 接入本地模型时确认 AICC 已列出结构化输出能力。用 2 分钟或不设限制观察慢回复，区分游戏等待、模型服务超时、额度拒绝和无效回复。AICC 实际路由、收费及本地推理速度留待安装实测。
+
 ## 0.3.1 AI 长等待和实战复核
 
 2026-12-14（北京时间）在 233 上按棋局版本、幂等键、任务号和追踪号配对两局 AICC 输入及输出。两局实际模型均为 `gpt-6.2-sol:reasoning-medium`，全部请求成功。时间为 AICC 服务端的输入到输出，迟到的调用也计入。输出包含推理 Token。

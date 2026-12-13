@@ -22,6 +22,7 @@ export interface Platform {
   instance: string;
   zone: string;
   chat: Chat;
+  listModels: () => Promise<unknown>;
   verify: (token: string) => Promise<boolean>;
   issue: (
     request: Record<string, unknown>,
@@ -101,7 +102,11 @@ export async function connect() {
     owner,
     instance,
     zone,
-    chat: (request) => buckyos.getAiccClient().helperLlmChat(request),
+    listModels: () => buckyos.getAiccClient().listModels({ view: "use" }),
+    chat: (request) =>
+      "exact_model" in request
+        ? buckyos.getAiccClient().chatCompletionsCreate(request)
+        : buckyos.getAiccClient().helperLlmChat(request),
     verify: (token) =>
       buckyos.getServiceRpcClient("verify-hub").call("verify_token", {
         session_token: token,

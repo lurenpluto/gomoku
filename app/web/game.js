@@ -6,6 +6,7 @@ import {
   record,
 } from "./diagnostics.js";
 import { coord, refreshAnalysis, syncTurns } from "./turns.js";
+import { setupModels } from "./models.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (parent, tag, cls = "") => {
@@ -158,6 +159,7 @@ if (waitOptions.some((option) => option.value === savedWait)) {
   $("aiWait").value = savedWait;
 }
 $("aiWait").onchange = () => preference("aiWait", $("aiWait").value);
+const models = setupModels(api, () => state);
 
 function waitingMessage(ms = 15000) {
   const option = waitOptions.find((item) => Number(item.value) === ms);
@@ -200,7 +202,8 @@ async function api(path, data, signal, retry = true) {
   const result = await res.json().catch(() => ({}));
   if (
     !res.ok ||
-    !(result.state || result.ticket || result.analysis ||
+    !(result.state || result.ticket || result.analysis || result.stats ||
+      Array.isArray(result.models) ||
       Array.isArray(result.rooms))
   ) {
     const err = new Error(result.error || `服务响应异常 (${res.status})`);
@@ -402,6 +405,7 @@ function accept(
     clearTimeout(submitTimer);
     pending = null;
   }
+  if (!state && zone && next.ai) models.restore();
   state = next;
   syncTurns(next, () => api(apiBase() + "/analysis"));
   if (moved) ring();
@@ -577,6 +581,10 @@ async function submit(type, point) {
   const command = { type, point, revision: state.revision };
   if (state.ai && zone && type === "move") {
     command.aiWaitMs = Number($("aiWait").value);
+    if (models.blocked()) {
+      return message("请在设置中确认对战模型，或选择跟随系统");
+    }
+    if (models.selected()) command.aiModel = models.selected();
   }
   const serial = epoch;
   pending = {

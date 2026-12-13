@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import type { Choice, Decision } from "./ai.ts";
+import { compareModels } from "./models.ts";
 
 export class Problem extends Error {
   constructor(public status: number, message: string) {
@@ -140,6 +141,7 @@ export type Command = {
   revision: number;
   point?: number;
   aiWaitMs?: number;
+  aiModel?: string;
 };
 export function play(room: Room, player: Actor, input: Command) {
   const me = seat(room, player);
@@ -293,6 +295,19 @@ export class Rooms {
       });
     }
     return entries;
+  }
+  stats(owner: string, id: string | null) {
+    const games = this.db.prepare(
+      "SELECT data FROM rooms WHERE instance=? AND expires>? AND (? IS NULL OR id=?) ORDER BY expires DESC",
+    ).iterate(this.instance, Date.now(), id, id);
+    const matches = [];
+    for (const row of games) {
+      const room: Room = JSON.parse(String(row.data));
+      if (room.host === owner && isComputer(room)) {
+        matches.push({ room, turns: this.analysis(room) });
+      }
+    }
+    return compareModels(matches);
   }
   purge() {
     this.db.prepare("DELETE FROM rooms WHERE instance=? AND expires<=?").run(

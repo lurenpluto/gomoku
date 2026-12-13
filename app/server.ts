@@ -14,6 +14,7 @@ import {
 } from "./game.ts";
 import { actor, callback, invite, type Platform } from "./platform.ts";
 import { decide, type Decision, shortlist } from "./ai.ts";
+import { catalog, modelInfo } from "./models.ts";
 import type { Notifications } from "./kernel.ts";
 import build from "./sdk/gomoku-build.json" with { type: "json" };
 
@@ -55,6 +56,7 @@ const files: Record<string, string> = {
   "game.js": "text/javascript;charset=utf-8",
   "diagnostics.js": "text/javascript;charset=utf-8",
   "turns.js": "text/javascript;charset=utf-8",
+  "models.js": "text/javascript;charset=utf-8",
   "game.css": "text/css;charset=utf-8",
   "icon.svg": "image/svg+xml",
   "landscape.svg": "image/svg+xml",
@@ -112,7 +114,26 @@ export function makeApp(options: Options) {
   const sockets = new Map<WebSocket, Player>();
   const latest = new Map<string, { trace: MoveTrace; committed: number }>();
   let closed = false;
-  const thinking = new Map<string, AbortController>();
+  const thinking = new Map<
+    string,
+    { controller: AbortController; requested?: string }
+  >();
+  let allowed = new Map<string, string>();
+  let listing: Promise<ReturnType<typeof catalog>> | undefined;
+  async function loadCatalog() {
+    const timeout = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => timeout.reject(Error("读取模型超时")),
+      10000,
+    );
+    try {
+      return catalog(
+        await Promise.race([platform!.listModels(), timeout.promise]),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const checks = new Set<Check>();
   const purge = setInterval(() => {
     for (const [id, move] of latest) {
@@ -207,14 +228,19 @@ export function makeApp(options: Options) {
       });
     }
   }
-  async function respond(room: Room, recover = false, waitMs = 15000) {
+  async function respond(
+    room: Room,
+    recover = false,
+    waitMs = 15000,
+    exact?: string,
+  ) {
     const { id, revision } = room;
     if (
       !isComputer(room) || room.winner || room.moves.length % 2 !== 1 ||
       thinking.has(id)
     ) return;
     const controller = new AbortController();
-    thinking.set(id, controller);
+    thinking.set(id, { controller, requested: modelInfo(exact)?.model });
     const expiry = setTimeout(
       () => controller.abort(),
       Math.max(0, room.expires - Date.now()),
@@ -228,6 +254,7 @@ export function makeApp(options: Options) {
         (answer) => {
           if (!closed) rooms.late(id, room.moves.length + 1, answer);
         },
+        exact,
       );
       if (controller.signal.aborted) return;
       if (recover && ai.source === "local") {
@@ -264,15 +291,18 @@ export function makeApp(options: Options) {
     if (identity.expires && identity.expires <= Date.now()) {
       throw new Problem(401, "请刷新登录");
     }
-    const waitMs =
-      isComputer(room) && identity !== computer && input?.type === "move"
-        ? input.aiWaitMs === undefined ? 15000 : input.aiWaitMs
-        : undefined;
-    if (
-      waitMs !== undefined &&
-      ![15000, 30000, 45000, 60000, 120000, 0].includes(waitMs)
-    ) {
-      throw new Problem(400, "无效的 AI 等待上限");
+    let waitMs, exact;
+    if (isComputer(room) && identity !== computer && input?.type === "move") {
+      waitMs = input.aiWaitMs === undefined ? 15000 : input.aiWaitMs;
+      if (![15000, 30000, 45000, 60000, 120000, 0].includes(waitMs)) {
+        throw new Problem(400, "无效的 AI 等待上限");
+      }
+      if (input.aiModel !== undefined) {
+        exact = allowed.get(input.aiModel);
+        if (!exact) {
+          throw new Problem(400, "模型不可用，请在设置中刷新或选择跟随系统");
+        }
+      }
     }
     play(room, identity, input);
     rooms.put(
@@ -295,8 +325,8 @@ export function makeApp(options: Options) {
     };
     latest.set(id, { committed, trace });
     changed(room);
-    if (room.winner) thinking.get(id)?.abort();
-    else if (identity !== computer) void respond(room, false, waitMs);
+    if (room.winner) thinking.get(id)?.controller.abort();
+    else if (identity !== computer) void respond(room, false, waitMs, exact);
     return room;
   }
 
@@ -412,11 +442,34 @@ export function makeApp(options: Options) {
     const id = match?.[1] ?? "";
     const action = match?.[2];
     if (get && action === "socket") return socketFor(req, id);
-    if (!match && path !== "/api/rooms") throw new Problem(404, "找不到资源");
+    const models = get && path === "/api/rooms/models";
+    const stats = get && path === "/api/rooms/stats";
+    if (!match && !models && !stats && path !== "/api/rooms") {
+      throw new Problem(404, "找不到资源");
+    }
     if (req.headers.get("x-gomoku") !== "1") throw new Problem(403, "请求无效");
     const auth = async () =>
       platform ? await actor(req, platform) : options.developer(req);
     const { identity, verification } = await verify(id, auth);
+    if (models || stats) {
+      if (!platform || !identity.owner) {
+        throw new Problem(403, "仅对安装账号开放");
+      }
+      if (stats) {
+        return reply({
+          stats: rooms.stats(identity.id, url.searchParams.get("room")),
+        });
+      }
+      try {
+        listing ??= loadCatalog().finally(() => listing = undefined);
+        const result = await listing;
+        allowed = result.entries;
+        return reply({ models: result.models });
+      } catch {
+        allowed.clear();
+        throw new Problem(503, "暂时无法读取模型，请刷新或使用跟随系统");
+      }
+    }
     if (!match && get) {
       return reply({
         canCreate: identity.owner,
@@ -470,8 +523,9 @@ export function makeApp(options: Options) {
         ...entry,
         choices: shortlist(authorized.moves.slice(0, entry.ply - 1)).choices,
       }));
-      const current = thinking.has(id) && !authorized.winner
-        ? shortlist(authorized.moves)
+      const active = thinking.get(id);
+      const current = active && !authorized.winner
+        ? { ...shortlist(authorized.moves), requested: active.requested }
         : undefined;
       return reply({
         analysis: { revision: authorized.revision, turns, current },
@@ -571,7 +625,7 @@ export function makeApp(options: Options) {
     async close() {
       closed = true;
       clearInterval(purge);
-      for (const controller of thinking.values()) controller.abort();
+      for (const { controller } of thinking.values()) controller.abort();
       for (const socket of sockets.keys()) socket.close(1001);
       for (const list of waiters.values()) {
         for (const waiter of list) waiter.finish("abort");

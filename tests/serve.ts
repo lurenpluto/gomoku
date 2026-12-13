@@ -11,6 +11,21 @@ const installed = listen(
       owner: "alice",
       instance: "gomoku@alice",
       zone: "zone.invalid",
+      listModels: () =>
+        Promise.resolve({
+          models: [
+            "test-model:reasoning-medium@private-provider",
+            "test-model:reasoning-low@private-provider",
+            "local/stone-7b@private-local",
+          ].map((exact_model) => ({
+            exact_model,
+            api_types: ["llm"],
+            capabilities: { json_schema: true },
+            provider_profile_id: exact_model.startsWith("local")
+              ? "ollama"
+              : "openai",
+          })),
+        }),
       verify: (token) => Promise.resolve(token.startsWith("test.")),
       issue: () => {
         throw Error("unexpected invite");
@@ -40,7 +55,9 @@ const installed = listen(
           },
           route_trace: {
             attempts: [],
-            final_model: "test-model:reasoning-medium@private-provider",
+            final_model: "exact_model" in q
+              ? q.exact_model
+              : "test-model:reasoning-medium@private-provider",
           },
         };
       },

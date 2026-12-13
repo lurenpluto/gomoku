@@ -41,7 +41,14 @@ export function compareAI(log) {
   const reported = calls.filter((a) => Number.isFinite(a.totalTokens));
   const groups = new Map();
   for (const ai of samples) {
-    const key = [ai.source, ai.model, ai.reason].join("|");
+    const key = [
+      ai.source,
+      ai.model,
+      ai.providerTag,
+      ai.requested,
+      ai.requestedProvider,
+      ai.reason,
+    ].join("|");
     const group = groups.get(key) ?? [];
     group.push(ai);
     groups.set(key, group);
@@ -49,6 +56,8 @@ export function compareAI(log) {
   const rows = [...groups.values()].map((group) => ({
     "来源": group[0].source,
     "模型": group[0].model ?? "—",
+    "服务编号": group[0].providerTag ?? "—",
+    "指定模型": group[0].requested ?? "跟随系统",
     "原因": group[0].reason ?? "—",
     "手数": group.length,
     "调用中位数 / P95 (ms)": stats(group.map((a) => a.callMs)),

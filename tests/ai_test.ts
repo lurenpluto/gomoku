@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { type Chat, decide, shortlist } from "../app/ai.ts";
-import { computer, create, join, play, seat } from "../app/game.ts";
+import { type Chat, decide, type Decision, shortlist } from "../app/ai.ts";
+import { computer, create, join, play, type Room, seat } from "../app/game.ts";
 import { development } from "../dev.ts";
 import { delay, serve } from "./support.ts";
 
@@ -111,6 +111,14 @@ Deno.test("AI 处理非法回复、额度拒绝、超时和缺少用量，不暴
         }),
     ],
     ["rpc_error", () => Promise.reject({ code: "private" })],
+    [
+      "unpriced",
+      () =>
+        Promise.reject({
+          code: "resource_not_permitted",
+          data: { details: { reason: "unpriced" } },
+        }),
+    ],
     ["running", () => Promise.resolve({ task_id: "1", status: "running" })],
     ["timeout", () => new Promise(() => {})],
   ];
@@ -157,7 +165,11 @@ Deno.test("AI 不设上限时仍接受慢回复、响应取消和平台超时", 
   assert.equal(failed.ai.reason, "timeout");
 });
 
-function installed(chat: Chat, onVerify?: () => void) {
+function installed(
+  chat: Chat,
+  onVerify?: () => void,
+  listModels: () => Promise<unknown> = () => Promise.resolve({ models: [] }),
+) {
   const { rooms, kernel } = development();
   const server = serve({
     rooms,
@@ -166,6 +178,7 @@ function installed(chat: Chat, onVerify?: () => void) {
       owner: "alice",
       instance: "game@alice",
       zone: "test.invalid",
+      listModels,
       chat,
       verify: () => {
         onVerify?.();
@@ -196,6 +209,198 @@ function installed(chat: Chat, onVerify?: () => void) {
     ),
   };
 }
+
+Deno.test("手动模型仅限目录中支持结构化输出的选项，清单变更不提交错误的黑棋", async () => {
+  const exact = "local/stone-7b:reasoning-low@private-device";
+  const item = {
+    exact_model: exact,
+    api_types: ["llm"],
+    capabilities: { json_schema: true },
+  };
+  const list = [
+    item,
+    item,
+    { ...item, exact_model: "vision@private", api_types: ["image.txt2img"] },
+    { ...item, exact_model: "locked@private", accessible: false },
+    { ...item, exact_model: "unusable@private", usable: false },
+    {
+      ...item,
+      exact_model: "unpriced@private",
+      credit_price: { state: "unpriced" },
+    },
+    {
+      ...item,
+      exact_model: "plain@private",
+      capabilities: { json_schema: false },
+    },
+    { ...item, exact_model: "invalid" },
+    null,
+  ];
+  let readable = true, lists = 0;
+  const calls: Parameters<Chat>[0][] = [];
+  const wait = Promise.withResolvers<Result>();
+  const { owner, guest, close } = installed(
+    (q) => {
+      calls.push(q);
+      return wait.promise;
+    },
+    undefined,
+    async () => {
+      lists++;
+      await delay(25);
+      if (!readable) throw Error("private");
+      return { models: list, catalog: { secret: 1 } };
+    },
+  );
+  try {
+    await guest("/models", undefined, 403);
+    await guest("/stats", undefined, 403);
+    assert.equal(lists, 0);
+    const [{ models }] = await Promise.all([
+      owner("/models"),
+      owner("/models"),
+    ]);
+    assert.equal(lists, 1);
+    assert.equal(models.length, 1);
+    assert.equal(models[0].model, "local/stone-7b:reasoning-low");
+    assert.doesNotMatch(JSON.stringify(models), /private|secret|catalog/);
+    const { state } = await owner("", { opponent: "ai" });
+    const path = "/" + state.id;
+    const move = { type: "move", point: 112, revision: 1 };
+    for (const aiModel of [exact, null, "", 1, {}, models[0].id + "x"]) {
+      await owner(path + "/play", { ...move, aiModel }, 400);
+    }
+    list.length = 0;
+    assert.deepEqual((await owner("/models")).models, []);
+    await owner(path + "/play", { ...move, aiModel: models[0].id }, 400);
+    assert.equal(calls.length, 0);
+    assert.deepEqual((await owner(path)).state.moves, []);
+    list.push(item);
+    await owner("/models");
+    await owner(path + "/play", { ...move, aiModel: models[0].id });
+    assert.equal(calls.length, 1);
+    assert.ok("exact_model" in calls[0] && calls[0].exact_model === exact);
+    assert.equal(
+      (await owner(path + "/analysis")).analysis.current.requested,
+      models[0].model,
+    );
+    readable = false;
+    const failure = await owner("/models", undefined, 503);
+    assert.doesNotMatch(JSON.stringify(failure), /private/);
+    const result = answer(
+      JSON.stringify({ point: shortlist([112]).choices[2] }),
+    );
+    wait.resolve(result);
+    const { trace } = await owner(path + "?after=2");
+    assert.equal(trace.ai.requested, models[0].model);
+    assert.equal(trace.ai.model, "test-llm");
+    const { stats } = await owner("/stats?room=" + state.id);
+    assert.equal(stats.rows[0].model, "test-llm");
+    assert.equal(stats.rows[0].adopted, 1);
+    assert.equal(stats.rows[0].tokens, 49);
+    assert.doesNotMatch(
+      JSON.stringify({ trace, stats }),
+      /private|secret|task_id|alice/,
+    );
+    await owner(path + "/play", {
+      ...move,
+      revision: 3,
+      point: 0,
+      aiModel: models[0].id,
+    }, 400);
+    await owner(path + "/play", { ...move, revision: 3, point: 0 });
+    assert.equal(calls.length, 2);
+    assert.ok(
+      "logical_model" in calls[1] && calls[1].logical_model === "llm.chat",
+    );
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("模型对比按实际模型、级别与服务分组，按棋局去重并隔离过期及他人记录", () => {
+  const { rooms } = development();
+  const sample: Decision = {
+    source: "aicc",
+    model: "stone:reasoning-low",
+    providerTag: "serviceA",
+    callMs: 100,
+    totalTokens: 45,
+    inputTokens: 32,
+    outputTokens: 13,
+    reasoningTokens: 9,
+  };
+  function save(
+    decisions: Decision[],
+    winner: Room["winner"],
+    host = "alice",
+    expired = false,
+    resigned = false,
+  ) {
+    const room = create(host);
+    join(room, computer.id);
+    if (expired) room.expires = Date.now() - 1;
+    for (const ai of decisions) {
+      room.moves.push(room.moves.length, room.moves.length + 1);
+      rooms.put(room, Date.now(), ai);
+    }
+    room.winner = winner;
+    room.resigned = resigned;
+    rooms.put(room);
+    return room.id;
+  }
+  try {
+    const first = save([sample, { ...sample, callMs: 300 }, {
+      source: "tactic",
+      reason: "win",
+    }], "white");
+    save([sample, { ...sample, model: "stone:reasoning-high" }], "black");
+    save([sample], "white", "alice", false, true);
+    save([sample], "white", "other");
+    save([sample], "white", "alice", true);
+    save([{ ...sample, providerTag: "serviceB" }], "black");
+    const timeout = save([{
+      source: "fallback",
+      callMs: 15000,
+      reason: "timeout",
+      requested: sample.model,
+    }], "white");
+    rooms.late(timeout, 2, { ai: { ...sample, callMs: 25000 }, point: 1 });
+    const missing = save([{
+      source: "fallback",
+      callMs: 15000,
+      reason: "timeout",
+    }], null);
+    const one = rooms.stats("alice", first);
+    assert.equal(one.games, 1);
+    assert.equal(one.rows[0].calls, 2);
+    assert.equal(one.rows[0].medianMs, 200);
+    assert.equal(one.rows[0].tokens, 90);
+    assert.equal(one.rows[0].reasoning, 18);
+    const all = rooms.stats("alice", null);
+    assert.equal(all.games, 6);
+    assert.equal(all.tactics, 1);
+    assert.equal(all.rows.length, 4);
+    const main = all.rows[0];
+    assert.equal(main.calls, 5);
+    assert.equal(main.games, 4);
+    assert.equal(main.adopted, 4);
+    assert.equal(main.timeouts, 1);
+    assert.equal(main.late, 1);
+    assert.equal(main.maxMs, 25000);
+    assert.equal(main.meanMs, 5120);
+    assert.equal(main.tokens, 225);
+    assert.equal(main.wins, 1);
+    assert.equal(main.losses, 0);
+    assert.equal(all.rows.find((r) => r.providerTag === "serviceB")?.losses, 1);
+    const absent = rooms.stats("alice", missing).rows[0];
+    assert.equal(absent.meanMs, undefined);
+    assert.equal(absent.tokens, undefined);
+    assert.equal(absent.failures.timeout, 1);
+  } finally {
+    rooms.close();
+  }
+});
 
 Deno.test("仅安装账号可以开 AI 局，HTTP 并发恢复只请求一次，认输后丢弃迟到的模型回复", async () => {
   const gate = Promise.withResolvers<Result>();

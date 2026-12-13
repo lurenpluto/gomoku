@@ -273,6 +273,9 @@ Deno.test("模拟 Verify Hub 和 Control Panel，含四种回调、重放、邀�
     owner: "alice",
     instance: "gomoku.test@alice",
     zone: "test.invalid",
+    listModels: () => {
+      throw Error("好友对局不应读取模型");
+    },
     chat: () => {
       throw Error("好友对局不应请求模型");
     },

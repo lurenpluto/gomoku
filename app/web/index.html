@@ -184,6 +184,18 @@
         </div>
         <p id="status">双向长连接</p>
         <div id="waitSetting" hidden>
+          <div class="modelHeader">
+            <h3><svg><use href="#spark"/></svg>系统 AI</h3>
+            <button id="compareModels" aria-haspopup="dialog">实战对比 <span aria-hidden="true">↗</span></button>
+          </div>
+          <div class="modelSelect">
+            <label for="aiModel">对战模型</label>
+            <select id="aiModel" aria-describedby="modelHint"><option value="">跟随系统 · llm.chat</option></select>
+            <button id="refreshModels" aria-label="刷新模型列表" title="刷新模型列表"><svg><use href="#restart"/></svg></button>
+          </div>
+          <p id="modelHint" role="status"></p>
+          <label for="aiEffort">推理级别</label>
+          <select id="aiEffort" disabled><option>跟随系统</option></select>
           <label for="aiWait">AI 等待上限</label>
           <select id="aiWait" aria-describedby="aiWaitHint">
             <option value="15000">15 秒</option>
@@ -193,7 +205,7 @@
             <option value="120000">2 分钟</option>
             <option value="0">不设限制</option>
           </select>
-          <p id="aiWaitHint">下一次落黑棋生效。选「不设限制」时，模型服务仍可能超时。超时后由本地棋手接管，模型仍可能产生用量。</p>
+          <p id="aiWaitHint">下一次落黑棋生效。不设限制时模型服务仍可能超时。超时由本地接管，模型仍可能产生用量。</p>
         </div>
       </div>
       <h3>通信记录</h3>
@@ -223,6 +235,25 @@
         <button id="clearLog">清空记录</button>
         <button class="secondary" id="export">导出 JSON</button>
       </div>
+    </dialog>
+    <dialog id="modelReport" aria-labelledby="reportHeading">
+      <button class="close" aria-label="关闭实战对比"><svg><use href="#close"/></svg></button>
+      <h2 id="reportHeading">AI 实战对比</h2>
+      <div class="reportTools">
+        <div role="group" aria-label="统计范围">
+          <button id="currentGame" aria-pressed="true">本局</button>
+          <button id="allGames" aria-pressed="false">近 24 小时</button>
+        </div>
+        <button id="refreshStats" aria-label="刷新统计"><svg><use href="#restart"/></svg>刷新</button>
+      </div>
+      <p id="statsStatus" role="status"></p>
+      <div id="modelRows"></div>
+      <details>
+        <summary>统计口径</summary>
+        <p>按实际模型、推理级别和服务编号分组。近 24 小时包含这段时间内创建的对局。旧记录没有服务编号时单列。系统未确认模型的请求单列，不计入模型响应耗时。</p>
+        <p>响应耗时统计收到模型回答的调用，含迟到回复。平均 Token 按上报次数计算，推理已计入输出。规则落子不计入模型调用。</p>
+        <p>胜负从白棋视角统计。仅计入由同一模型完成、记录完整、无接管和认输的终局，可包含规则落子。</p>
+      </details>
     </dialog>
     <dialog id="giveUp">
       <h2>确认认输？</h2>
