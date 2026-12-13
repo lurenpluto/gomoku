@@ -2,7 +2,7 @@
   "schema_version": 1,
   "did": "did:bns:gomoku.lurenpluto",
   "name": "gomoku",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "owner": "did:bns:lurenpluto",
   "author": "did:bns:lurenpluto",
   "show_name": "松间五子棋",

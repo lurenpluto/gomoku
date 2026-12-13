@@ -124,6 +124,39 @@ Deno.test("AI 处理非法回复、额度拒绝、超时和缺少用量，不暴
   }
 });
 
+Deno.test("AI 不设上限时仍接受慢回复、响应取消和平台超时", async () => {
+  const room = whiteTurn();
+  const point = shortlist(room.moves).choices[1];
+  const slow = await decide(
+    room,
+    async () => {
+      await delay(25);
+      return answer(JSON.stringify({ point }));
+    },
+    undefined,
+    0,
+  );
+  assert.equal(slow.ai.source, "aicc");
+  assert.equal(slow.point, point);
+  const controller = new AbortController();
+  const pending = decide(
+    room,
+    () => new Promise(() => {}),
+    controller.signal,
+    0,
+  );
+  controller.abort();
+  assert.equal((await pending).ai.reason, "cancelled");
+  const failed = await decide(
+    room,
+    () => Promise.reject({ code: "timeout" }),
+    undefined,
+    0,
+  );
+  assert.equal(failed.ai.source, "fallback");
+  assert.equal(failed.ai.reason, "timeout");
+});
+
 function installed(chat: Chat, onVerify?: () => void) {
   const { rooms, kernel } = development();
   const server = serve({
@@ -187,6 +220,7 @@ Deno.test("仅安装账号可以开 AI 局，HTTP 并发恢复只请求一次，
     const move = { type: "move", point: 112, revision: 1 };
     const submitted = await owner(path + "/play", move);
     assert.equal(submitted.state.turn, "white");
+    assert.equal(submitted.state.aiWaitMs, 15000);
     assert.equal(submitted.trace.transport, "http");
     await owner(path + "/play", move, 409);
     await owner(path + "/play", { ...move, revision: 2, point: 111 }, 409);
@@ -198,6 +232,27 @@ Deno.test("仅安装账号可以开 AI 局，HTTP 并发恢复只请求一次，
     await delay(15);
     assert.deepEqual((await owner(path)).state.moves, [112]);
     assert.equal((await owner("")).rooms.length, 0);
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("AI 长等待与不设上限按手保存，回局沿用该手设置", async () => {
+  const { owner, close } = installed(() => new Promise(() => {}));
+  try {
+    for (const aiWaitMs of [60000, 120000, 0]) {
+      const { state } = await owner("", { opponent: "ai" });
+      const path = "/" + state.id;
+      const move = { type: "move", point: 112, revision: 1, aiWaitMs };
+      const posted = await owner(path + "/play", move);
+      assert.equal(posted.state.aiWaitMs, aiWaitMs);
+      await delay(15);
+      const resumed = await owner(path);
+      assert.equal(resumed.state.aiWaitMs, aiWaitMs);
+      assert.equal(resumed.state.turn, "white");
+      const end = await owner(path + "/play", { type: "resign", revision: 2 });
+      assert.equal(end.state.winner, "white");
+    }
   } finally {
     await close();
   }
@@ -226,7 +281,9 @@ Deno.test("仅房主可看 AI 详情，模型名保留推理档位，私有状�
     const path = "/" + state.id;
     await guest(path + "/analysis", undefined, 403);
     const move = { type: "move", point: 112, revision: 1 };
-    await owner(path + "/play", { ...move, aiWaitMs: 0 }, 400);
+    for (const aiWaitMs of [-1, 1, 90000, "0", null, false]) {
+      await owner(path + "/play", { ...move, aiWaitMs }, 400);
+    }
     const posted = await owner(path + "/play", { ...move, aiWaitMs: 30000 });
     assert.equal(posted.state.aiWaitMs, 30000);
     const result = await owner(path + "?after=2");

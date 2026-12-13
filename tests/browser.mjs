@@ -379,6 +379,14 @@ try {
   assert.equal(await ai.isVisible("#analysis"), false);
   assert.equal(await ai.isVisible("#channels"), false);
   await ai.click("#diagnostic");
+  assert.deepEqual(await ai.locator("#aiWait option").allTextContents(), [
+    "15 秒",
+    "30 秒",
+    "45 秒",
+    "1 分钟",
+    "2 分钟",
+    "不设限制",
+  ]);
   await ai.selectOption("#aiWait", "45000");
   await ai.click("#telemetry .close");
   await ai.click("#showAI");
@@ -397,6 +405,8 @@ try {
     if (!i) {
       await ai.locator("#steps .waiting").waitFor();
       assert.match(await ai.innerText("#aiInfo"), /45 秒/);
+    } else {
+      assert.match(await ai.innerText("#aiInfo"), /本手不设等待上限/);
     }
     await ai.locator("#cells .white").nth(i).waitFor();
     await ai.getByRole("heading", { name: "轮到你了" }).waitFor();
@@ -411,6 +421,9 @@ try {
         fullPage: true,
       });
       await ai.click("#hideAI");
+      await ai.click("#diagnostic");
+      await ai.selectOption("#aiWait", "0");
+      await ai.click("#telemetry .close");
       await ai.click("#back");
       await ai.getByRole("link", { name: /系统 AI.*继续对局/ }).click();
       await ai.locator("#status.live").waitFor({ state: "attached" });
@@ -442,7 +455,7 @@ try {
   await ai.click("#hideAI");
   await ai.click("#diagnostic");
   await ai.locator("#telemetry").evaluate((d) => d.scrollTop = 0);
-  assert.equal(await ai.inputValue("#aiWait"), "45000");
+  assert.equal(await ai.inputValue("#aiWait"), "0");
   await ai.screenshot({ path: "test-results/settings-mobile.png" });
   const log = await exportLog(ai);
   const decisions = log.events.filter((e) => e.trace?.ai).reverse();

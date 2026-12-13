@@ -185,8 +185,15 @@
         <p id="status">双向长连接</p>
         <div id="waitSetting" hidden>
           <label for="aiWait">AI 等待上限</label>
-          <select id="aiWait"><option value="15000">15 秒</option><option value="30000">30 秒</option><option value="45000">45 秒</option></select>
-          <p>下一次落黑棋生效。超时后由本地棋手接管，模型仍可能产生用量。</p>
+          <select id="aiWait" aria-describedby="aiWaitHint">
+            <option value="15000">15 秒</option>
+            <option value="30000">30 秒</option>
+            <option value="45000">45 秒</option>
+            <option value="60000">1 分钟</option>
+            <option value="120000">2 分钟</option>
+            <option value="0">不设限制</option>
+          </select>
+          <p id="aiWaitHint">下一次落黑棋生效。选「不设限制」时，模型服务仍可能超时。超时后由本地棋手接管，模型仍可能产生用量。</p>
         </div>
       </div>
       <h3>通信记录</h3>

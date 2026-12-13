@@ -153,10 +153,19 @@ $("export").onclick = async () => {
   downloadLog(zone ? "BuckyOS" : "local", state?.revision, mode, appVersion);
 };
 const savedWait = preference("aiWait");
-if (["15000", "30000", "45000"].includes(savedWait)) {
+const waitOptions = Array.from($("aiWait").options);
+if (waitOptions.some((option) => option.value === savedWait)) {
   $("aiWait").value = savedWait;
 }
 $("aiWait").onchange = () => preference("aiWait", $("aiWait").value);
+
+function waitingMessage(ms = 15000) {
+  const option = waitOptions.find((item) => Number(item.value) === ms);
+  return "正在选择白棋落点，" +
+    (ms === 0
+      ? "本手不设等待上限"
+      : "最多等待 " + (option?.label ?? ms / 1000 + " 秒"));
+}
 $("audience").onchange = () => $("did").hidden = $("audience").value === "open";
 
 async function refresh() {
@@ -277,10 +286,7 @@ function render(pop = false) {
         ? "棋谱会交给系统配置的模型选点，可能消耗安装账号的 AI 额度。超时或出错时由本地棋手接管该手。"
         : "开发版由本地棋手选点，不调用系统模型。"
       : state.turn === "white"
-      ? zone
-        ? "正在选择白棋落点，最多等待 " + ((state.aiWaitMs ?? 15000) / 1000) +
-          " 秒"
-        : "本地棋手正在选点"
+      ? zone ? waitingMessage(state.aiWaitMs) : "本地棋手正在选点"
       : lastAI
       ? "上一手白棋 · " + aiLabel(lastAI)
       : zone

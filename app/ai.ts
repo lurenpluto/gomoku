@@ -208,7 +208,9 @@ export async function decide(
   const cancel = () => interrupted.resolve("cancelled");
   signal?.throwIfAborted();
   signal?.addEventListener("abort", cancel, { once: true });
-  const timer = setTimeout(() => interrupted.resolve("timeout"), timeoutMs);
+  const timer = timeoutMs === 0
+    ? undefined
+    : setTimeout(() => interrupted.resolve("timeout"), timeoutMs);
   try {
     const pending = ask(room, chat, choices, start);
     const result = await Promise.race([pending, interrupted.promise]);

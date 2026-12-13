@@ -215,6 +215,10 @@ export function makeApp(options: Options) {
     ) return;
     const controller = new AbortController();
     thinking.set(id, controller);
+    const expiry = setTimeout(
+      () => controller.abort(),
+      Math.max(0, room.expires - Date.now()),
+    );
     try {
       const { point, ai } = await decide(
         room,
@@ -243,6 +247,7 @@ export function makeApp(options: Options) {
         console.warn("AI 落子失败", e instanceof Error ? e.name : "unknown");
       }
     } finally {
+      clearTimeout(expiry);
       thinking.delete(id);
     }
   }
@@ -261,9 +266,12 @@ export function makeApp(options: Options) {
     }
     const waitMs =
       isComputer(room) && identity !== computer && input?.type === "move"
-        ? input.aiWaitMs ?? 15000
+        ? input.aiWaitMs === undefined ? 15000 : input.aiWaitMs
         : undefined;
-    if (waitMs !== undefined && ![15000, 30000, 45000].includes(waitMs)) {
+    if (
+      waitMs !== undefined &&
+      ![15000, 30000, 45000, 60000, 120000, 0].includes(waitMs)
+    ) {
       throw new Problem(400, "无效的 AI 等待上限");
     }
     play(room, identity, input);
