@@ -11,6 +11,27 @@ const installed = listen(
       owner: "alice",
       instance: "gomoku@alice",
       zone: "zone.invalid",
+      routing: {
+        list: () =>
+          Promise.resolve({
+            groups: [
+              {
+                group_id: "private-route",
+                version: 1,
+                updated_at_ms: 1,
+                name: "快速对战",
+                usecases: { "llm.chat": { model: "test-model:reasoning-low@private-provider" } },
+              },
+              { group_id: "private-inherit", version: 1, updated_at_ms: 2, name: "日常对局" },
+            ],
+          }),
+        resolve: (id) =>
+          Promise.resolve(
+            id === "private-route"
+              ? "test-model:reasoning-low@private-provider"
+              : "test-model:reasoning-medium@private-provider",
+          ),
+      },
       listModels: () =>
         Promise.resolve({
           models: [
@@ -21,9 +42,7 @@ const installed = listen(
             exact_model,
             api_types: ["llm"],
             capabilities: { json_schema: true },
-            provider_profile_id: exact_model.startsWith("local")
-              ? "ollama"
-              : "openai",
+            provider_profile_id: exact_model.startsWith("local") ? "ollama" : "openai",
           })),
         }),
       verify: (token) => Promise.resolve(token.startsWith("test.")),
@@ -57,6 +76,8 @@ const installed = listen(
             attempts: [],
             final_model: "exact_model" in q
               ? q.exact_model
+              : q.route_group === "private-route"
+              ? "test-model:reasoning-low@private-provider"
               : "test-model:reasoning-medium@private-provider",
           },
         };

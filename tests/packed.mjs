@@ -6,6 +6,7 @@ const root = Deno.args[0];
 const app = "gomoku.lurenpluto.bns.did", instance = app + "@alice";
 const target = { kind: "app", app_instance_id: instance };
 const share = "inv-packed", did = "did:bns:bob";
+const groupId = "fixture-routing-group", groupModel = "small:reasoning-low@private";
 const fake = (claims) =>
   "fixture." +
   btoa(
@@ -80,14 +81,19 @@ globalThis.fetch = async (input, init) => {
   try {
     const { method, params, sys } = JSON.parse(init.body);
     observed.push(method);
-    const serviceName =
-      ["helper.llm_chat", "models.list", "chat.completions.create"].includes(
-          method,
-        )
-        ? "aicc"
-        : method === "resource.share.issue"
-        ? "control-panel"
-        : "verify-hub";
+    const serviceName = [
+        "helper.llm_chat",
+        "models.list",
+        "chat.completions.create",
+        "routing.groups.list",
+        "route.resolve",
+      ].includes(
+        method,
+      )
+      ? "aicc"
+      : method === "resource.share.issue"
+      ? "control-panel"
+      : "verify-hub";
     assert.equal(String(input), "http://test.invalid:3180/kapi/" + serviceName);
     const response = (result) => Response.json({ result, sys: [sys[0]] });
     if (method === "login_by_jwt") {
@@ -99,6 +105,31 @@ globalThis.fetch = async (input, init) => {
       return response({ session_token: service, refresh_token: "fixture" });
     }
     assert.equal(sys[1], service);
+    if (method === "routing.groups.list") {
+      assert.deepEqual(params, {});
+      return response({
+        groups: [{
+          group_id: groupId,
+          version: 3,
+          name: "快速对战",
+          updated_at_ms: 321,
+          usecases: { "llm.chat": { model: { value: groupModel } } },
+          app_ids: ["private"],
+        }],
+      });
+    }
+    if (method === "route.resolve") {
+      assert.deepEqual(params, {
+        api_type: "llm",
+        logical_model: "llm.chat",
+        requirements: { json_schema: true },
+        disable: { web_search: true },
+        route_group: groupId,
+        estimated_output_tokens: 192,
+        execution_mode: "immediate",
+      });
+      return response({ selected_exact_model: groupModel });
+    }
     if (method === "models.list") {
       assert.deepEqual(params, { view: "use" });
       return response({
@@ -115,11 +146,15 @@ globalThis.fetch = async (input, init) => {
         assert.equal(params.requirements.json_schema, true);
         assert.equal(params.disable.web_search, true);
         assert.ok(!("exact_model" in params));
+        assert.equal(
+          params.route_group,
+          observed.filter((m) => m === method).length === 3 ? groupId : undefined,
+        );
       } else {
         assert.equal(params.exact_model, "test-model:reasoning-low@private");
         assert.equal(params.web_search, false);
         assert.ok(
-          !("requirements" in params || "logical_model" in params ||
+          !("requirements" in params || "logical_model" in params || "route_group" in params ||
             "disable" in params),
         );
       }
@@ -132,11 +167,10 @@ globalThis.fetch = async (input, init) => {
       );
       assert.match(params.idempotency_key, /^[0-9a-f]{64}$/);
       assert.doesNotMatch(
-        JSON.stringify({ ...params, exact_model: undefined }),
-        /alice|inv-packed|fixture|did:|private/,
+        JSON.stringify({ ...params, exact_model: undefined, route_group: undefined }),
+        /alice|inv-packed|fixture|did:|private|快速对战/,
       );
-      const choices =
-        params.response_format.json_schema.schema.properties.point.enum;
+      const choices = params.response_format.json_schema.schema.properties.point.enum;
       assert.equal(choices.length, 8);
       if (observed.filter((m) => m === method).length === 2) {
         return Response.json({
@@ -159,7 +193,7 @@ globalThis.fetch = async (input, init) => {
         usage: { input_tokens: 101, output_tokens: 5, total_tokens: 106 },
         route_trace: {
           attempts: [],
-          final_model: params.exact_model ?? "test-model@private",
+          final_model: params.exact_model ?? (params.route_group ? groupModel : "test-model@private"),
         },
       });
     }
@@ -268,10 +302,15 @@ try {
   const { models } = await request("/models", owner);
   assert.equal(models.length, 1);
   assert.doesNotMatch(JSON.stringify(models), /private/);
-  for (const revision of [1, 3, 5]) {
+  await request("/groups", guest, undefined, 403);
+  const { groups } = await request("/groups", owner);
+  assert.equal(groups[0].name, "快速对战");
+  assert.doesNotMatch(JSON.stringify(groups), /fixture|private|group_id/);
+  for (const revision of [1, 3, 5, 7]) {
     await request(aiPath + "/play", owner, {
       type: "move",
-      point: revision === 1 ? 112 : revision === 3 ? 0 : 224,
+      point: [112, 0, 224, 81][(revision - 1) / 2],
+      aiGroup: revision === 7 ? groups[0].id : undefined,
       aiModel: revision === 5 ? models[0].id : undefined,
       revision,
     });
@@ -292,6 +331,12 @@ try {
       assert.equal(update.trace.ai.source, "aicc");
       assert.equal(update.trace.ai.totalTokens, 106);
       assert.equal(update.trace.ai.model, "test-model");
+    } else if (revision === 7) {
+      assert.equal(update.trace.ai.source, "aicc");
+      assert.equal(update.trace.ai.groupTag, groups[0].id.slice(0, 8));
+      assert.equal(update.trace.ai.planned, "small:reasoning-low");
+      assert.equal(update.trace.ai.model, update.trace.ai.planned);
+      assert.equal(update.trace.ai.requested, undefined);
     } else if (revision === 5) {
       assert.equal(update.trace.ai.source, "aicc");
       assert.equal(update.trace.ai.model, "test-model:reasoning-low");
@@ -302,18 +347,30 @@ try {
     }
   }
   const details = await request(aiPath + "/analysis", owner);
-  assert.equal(details.analysis.turns.length, 3);
+  assert.equal(details.analysis.turns.length, 4);
   assert.equal(details.analysis.turns[1].ai.reason, "quota_exhausted");
   assert.ok((await request(aiPath, owner)).clock.times.every(Number.isFinite));
-  assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 2);
+  assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 3);
+  assert.equal(observed.filter((m) => m === "routing.groups.list").length, 2);
+  assert.equal(observed.filter((m) => m === "route.resolve").length, 1);
   assert.equal(
     observed.filter((m) => m === "chat.completions.create").length,
     1,
   );
   const { stats } = await request("/stats", owner);
-  assert.equal(stats.calls, 3);
-  assert.equal(stats.rows.length, 3);
+  assert.equal(stats.calls, 4);
+  assert.equal(stats.rows.length, 4);
   assert.doesNotMatch(JSON.stringify(stats), /private|alice|fixture/);
+  const again = await request(aiPath + "/play", owner, { type: "undo", revision: 9 });
+  assert.equal(again.moves.length, 6);
+  await request(aiPath + "/play", owner, { type: "move", point: 14, revision: again.revision });
+  const tactical = await request(aiPath + "?after=" + (again.revision + 1), owner);
+  assert.equal(tactical.moves.at(-1), 81);
+  const last = (await request(aiPath + "/analysis", owner)).analysis.turns.at(-1);
+  assert.deepEqual(last.ai, { source: "tactic", reason: "fork" });
+  assert.deepEqual(last.choices, [81]);
+  assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 3);
+  assert.equal((await request("/stats", owner)).stats.calls, 4);
   console.log("PIKG / AppService SDK + mock kRPC", observed);
 } finally {
   if (failure) console.error(failure);

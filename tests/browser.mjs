@@ -458,6 +458,14 @@ try {
   await fallback.click("#confirmCommand");
   await fallback.locator("#cells .white").waitFor({ state: "detached" });
   assert.equal(await fallback.locator("#cells .black").count(), 0);
+  await fallback.click("#showAI");
+  for (const [i, p] of [112, 0, 224, 14].entries()) {
+    await fallback.locator("#cells button").nth(p).click();
+    await fallback.locator("#cells .white").nth(i).waitFor();
+  }
+  await fallback.getByText("制造双胜点 · 未调用模型").waitFor();
+  assert.equal(await fallback.locator("#choices .chosen").count(), 1);
+  assert.equal(await fallback.isVisible("#modelUsage"), false);
   await fallback.close();
   await second.close();
   console.log("回退、通道切换、跨通道认输 ✓");
@@ -504,6 +512,11 @@ try {
     "不设限制",
   ]);
   await ai.selectOption("#aiWait", "45000");
+  assert.equal(
+    await ai.getAttribute("[data-route=system]", "aria-pressed"),
+    "true",
+  );
+  await ai.click("[data-route=manual]");
   await ai.waitForFunction(() =>
     document.querySelector("#aiModel").options.length === 3
   );
@@ -528,7 +541,7 @@ try {
   await ai.click("#refreshModels");
   await ai.locator("#modelHint").getByText(/可切换/).waitFor();
   assert.equal(await ai.locator("#aiEffort option:checked").innerText(), "中");
-  await ai.selectOption("#aiModel", "");
+  await ai.click("[data-route=system]");
   await ai.click("#compareModels");
   await ai.getByText(/暂无模型调用记录/).waitFor();
   await ai.click("#modelReport .close");
@@ -567,6 +580,7 @@ try {
       await ai.click("#hideAI");
       await ai.click("#diagnostic");
       await ai.selectOption("#aiWait", "0");
+      await ai.click("[data-route=manual]");
       await ai.selectOption("#aiModel", { label: "test-model · openai" });
       await ai.selectOption("#aiEffort", { label: "低" });
       await ai.screenshot({ path: "test-results/model-settings.png" });
@@ -667,7 +681,7 @@ try {
   await ai.click("#telemetry .close");
   await ai.setViewportSize({ width: 1366, height: 820 });
   await ai.click("#showAI");
-  await ai.locator("#cells button").nth(14).click();
+  await ai.locator("#cells button").nth(125).click();
   await ai.locator("#steps .waiting").waitFor();
   await ai.screenshot({ path: "test-results/ai-wait.png", fullPage: true });
   await ai.getByText(/迟到回复 · 未采用/).waitFor({ timeout: 24000 });
@@ -744,6 +758,102 @@ try {
   await ai.getByRole("link", { name: /系统 AI.*继续对局/ }).click();
   await ai.locator("#cells button:enabled").first().waitFor();
   await sameBoard(ai);
+  await ai.click("#diagnostic");
+  await ai.click("[data-mode=ws]");
+  await ai.click("[data-route=group]");
+  await ai.getByText(/选择 AI 中心已有的策略组/).waitFor();
+  const selectedRoute = ai.locator("#aiGroup option:checked");
+  assert.equal(await ai.isVisible("#aiEffort"), false);
+  await ai.selectOption("#aiGroup", { index: 2 });
+  assert.match(await ai.innerText("#modelHint"), /沿用应用或个人/);
+  await ai.selectOption("#aiGroup", { index: 1 });
+  const groupLabel = await selectedRoute.innerText();
+  assert.match(groupLabel, /快速对战 · #[0-9a-f]{8}/);
+  assert.match(await ai.innerText("#modelHint"), /test-model · 低/);
+  await ai.screenshot({ path: "test-results/strategy-settings.png" });
+  await ai.click("#telemetry .close");
+  await ai.reload();
+  await ai.locator("#status.live").waitFor({ state: "attached" });
+  await ai.setViewportSize({ width: 390, height: 844 });
+  await ai.click("#diagnostic");
+  await ai.locator("#modelHint").getByText(/test-model · 低/).waitFor();
+  assert.equal(await selectedRoute.innerText(), groupLabel);
+  await ai.screenshot({ path: "test-results/strategy-settings-mobile.png" });
+  assert.ok(
+    await ai.locator("#telemetry").evaluate((d) =>
+      d.scrollWidth <= d.clientWidth
+    ),
+  );
+  await ai.route(
+    "**/api/rooms/groups",
+    (r) => r.fulfill({ json: { groups: [] } }),
+    { times: 1 },
+  );
+  await ai.click("#refreshModels");
+  await ai.locator("#modelHint").getByText(/暂无可选策略组/).waitFor();
+  await ai.click("#telemetry .close");
+  await ai.locator("#cells button").nth(112).click();
+  await ai.locator("#message").getByText(/请在设置中确认/).waitFor();
+  assert.equal(await ai.locator("#cells .black").count(), 0);
+  await ai.click("#diagnostic");
+  await ai.locator("#modelHint").getByText(/test-model · 低/).waitFor();
+  await ai.click("#telemetry .close");
+  await ai.click("#showAI");
+  await ai.locator("#cells button").nth(112).click();
+  await ai.locator("#steps .waiting").waitFor();
+  assert.match(
+    await ai.innerText("#steps"),
+    /请求策略组.*预检.*reasoning-low/s,
+  );
+  await ai.locator("#choices .chosen").waitFor();
+  assert.match(await ai.innerText("#steps"), /实际 · test-model:reasoning-low/);
+  await ai.screenshot({
+    path: "test-results/strategy-detail-mobile.png",
+    fullPage: true,
+  });
+  await ai.click("#hideAI");
+  await ai.click("#diagnostic");
+  const routeLog = await exportLog(ai);
+  const turn = routeLog.events.find((e) => e.trace?.ai)?.trace.ai;
+  assert.equal(turn.groupTag, groupLabel.split("#")[1]);
+  assert.equal(turn.planned, turn.model);
+  assert.ok(Number.isFinite(turn.routeMs));
+  const routeStats = compareAI(routeLog).rows[0];
+  assert.equal(routeStats["指定模型"], "策略组 #" + turn.groupTag);
+  assert.equal(routeStats["预检模型"], turn.planned);
+  assert.notEqual(routeStats["预检中位数 / P95 (ms)"], "—");
+  assert.equal(turn.requested, undefined);
+  assert.doesNotMatch(
+    JSON.stringify(routeLog),
+    /快速对战|private|route_group|group_id/,
+  );
+  const firstRouteRoom = new URL(ai.url()).pathname;
+  await ai.click("#telemetry .close");
+  await ai.click("#back");
+  await ai.getByRole("button", { name: "新建对局" }).click();
+  await ai.click("#computer");
+  await ai.click("#action");
+  await ai.locator("#status.live").waitFor({ state: "attached" });
+  await ai.click("#diagnostic");
+  await ai.click("[data-route=system]");
+  await ai.click("#telemetry .close");
+  assert.equal(await ai.evaluate(() => localStorage.getItem("aiModel")), "");
+  await ai.click("#back");
+  await ai.locator('#games a[href="' + firstRouteRoom + '"]').click();
+  await ai.locator("#status.live").waitFor({ state: "attached" });
+  await ai.click("#diagnostic");
+  await ai.locator("#modelHint").getByText(/test-model · 低/).waitFor();
+  assert.equal(await selectedRoute.innerText(), groupLabel);
+  await ai.click("#telemetry .close");
+  await ai.click("#showAI");
+  await ai.locator("#steps").getByText(/请求策略组 · 快速对战/).waitFor();
+  assert.doesNotMatch(
+    await ai.evaluate(() => JSON.stringify(localStorage)),
+    /快速对战|private-route/,
+  );
+  console.log(
+    "策略组可按手选择、恢复和清除，目录为空时保留棋盘，预检与实际路由和日志已核对 ✓",
+  );
   await ai.close();
   console.log("好友列表、回局和 AI 再来一局复用原棋盘，旧记录和计时不串局 ✓");
   console.log(

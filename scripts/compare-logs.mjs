@@ -47,6 +47,9 @@ export function compareAI(log) {
       ai.providerTag,
       ai.requested,
       ai.requestedProvider,
+      ai.groupTag,
+      ai.planned,
+      ai.plannedProvider,
       ai.reason,
     ].join("|");
     const group = groups.get(key) ?? [];
@@ -57,7 +60,10 @@ export function compareAI(log) {
     "来源": group[0].source,
     "模型": group[0].model ?? "—",
     "服务编号": group[0].providerTag ?? "—",
-    "指定模型": group[0].requested ?? "跟随系统",
+    "指定模型": group[0].requested ??
+      (group[0].groupTag ? "策略组 #" + group[0].groupTag : "跟随系统"),
+    "预检模型": group[0].planned ?? "—",
+    "预检中位数 / P95 (ms)": stats(group.map((a) => a.routeMs)),
     "原因": group[0].reason ?? "—",
     "手数": group.length,
     "调用中位数 / P95 (ms)": stats(group.map((a) => a.callMs)),

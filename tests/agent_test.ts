@@ -12,6 +12,7 @@ import {
   validateMove,
 } from "../app/agent.ts";
 import { Rooms } from "../app/game.ts";
+import { callback, type Platform } from "../app/platform.ts";
 import { shortlist } from "../app/ai.ts";
 import { delay, serve } from "./support.ts";
 
@@ -118,6 +119,100 @@ Deno.test("Agent 只列出本人的就绪棋手，访客和只读棋手不能加
     assert.equal(bucketError({ code: "bucket_not_found" }), "missing");
   } finally {
     await server.close();
+  }
+});
+
+Deno.test("Agent 仍由本人选点回传，发送和验收都只接受化解活三的候选", async () => {
+  const server = fixture(unreachable);
+  try {
+    const { id, valid } = await open(server);
+    const room = server.rooms.get(id);
+    room.moves = [112, 97, 126, 140, 128, 127, 96];
+    room.revision = 8;
+    const { prompt } = instruction(room, "user/gomoku/alice/moves");
+    const { choices } = JSON.parse(prompt.split("\n")[1]);
+    assert.deepEqual(choices, [80, 144]);
+    const turn = { request: valid.request, revision: room.revision };
+    assert.throws(() => validateMove({ ...turn, point: 111 }, room), InvalidReply);
+    assert.equal(validateMove({ ...turn, point: choices[1] }, room), choices[1]);
+    assert.equal(room.moves.length, 7);
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("好友 Agent 预研：两个独立实例，好友手动转录棋谱，访客只提交白棋", async () => {
+  const did = "did:bns:alice", share = "inv-friend";
+  const rooms = new Rooms(":memory:", "gomoku@bob");
+  let resource: Record<string, unknown>;
+  const host: Platform = {
+    owner: "bob",
+    instance: "gomoku@bob",
+    zone: "friend.invalid",
+    chat: unreachable,
+    listModels: unreachable,
+    verify: () => Promise.resolve(true),
+    issue(q) {
+      assert.deepEqual(q.audience, { kind: "directed", did });
+      resource = { resource_id: q.resource_id, callback_secret: q.callback_secret, invite_id: share };
+      apply("inspect");
+      return Promise.resolve({ invite_id: share, url: "https://friend.invalid/sso/share/" + share });
+    },
+  };
+  function apply(operation: string) {
+    return callback(host, rooms, { ...resource, operation, did }, () => {});
+  }
+  const match = serve({ platform: host, rooms, kernel: {
+    start: () => Promise.resolve(),
+    publish: () => Promise.resolve("kmsg"),
+    close: () => Promise.resolve(),
+  } });
+  let reply = Promise.withResolvers<unknown>();
+  const personal = fixture(() => reply.promise);
+  try {
+    const black = match.client(ticket({ sub: "bob" }));
+    const guest = match.client(ticket({ restricted: true, resource_share: share, resource_share_did: did }));
+    const game = "/" + (await black("", { did })).state.id;
+    apply("prepare");
+    apply("commit");
+    assert.equal(apply("resume").ok, true);
+    await guest("/agents", undefined, 403);
+    await guest(game + "/agent", { op: "claim" }, 403);
+    const local = personal.black;
+    await local("", { ...options, did: "did:bns:bob" }, 400);
+    const board = "/" + (await local("", options)).state.id;
+    let revision = 1;
+    for (const point of [112, 0, 224, 14]) {
+      await black(game + "/play", { type: "move", point, revision });
+      const remote = (await guest(game)).state;
+      assert.equal(remote.me, "white");
+      const { state } = await local(board + "/play", {
+        type: "move", point: remote.moves.at(-1), revision,
+      });
+      assert.deepEqual(state.moves, remote.moves);
+      reply = Promise.withResolvers<unknown>();
+      const { prompt } = await local(board + "/agent", {
+        op: "claim", request: state.agent.pending.request, revision: state.revision,
+      });
+      const turn = JSON.parse(prompt.split("\n")[1]);
+      assert.deepEqual(turn.moves, remote.moves);
+      assert.doesNotMatch(prompt, /inv-friend|friend\.invalid|did:bns:bob|fixture\./);
+      reply.resolve({ request: turn.request, revision: turn.revision, point: turn.choices[0] });
+      const moved = (await local(board + "?after=" + state.revision)).state;
+      assert.equal(moved.agent.results.at(-1).source, "agent");
+      const action = { type: "move", revision: remote.revision, point: moved.moves.at(-1) };
+      const result = await guest(game + "/play", action);
+      assert.deepEqual(result.state.moves, moved.moves);
+      assert.equal(result.state.agent, undefined);
+      assert.equal(result.trace.side, "white");
+      assert.equal(result.trace.agent, undefined);
+      await guest(game + "/play", action, 409);
+      revision = result.state.revision;
+    }
+    assert.deepEqual((await black(game)).state.moves, (await local(board)).state.moves);
+  } finally {
+    await personal.close();
+    await match.close();
   }
 });
 

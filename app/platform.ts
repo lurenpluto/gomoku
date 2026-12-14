@@ -15,7 +15,8 @@ import {
   sameSecret,
 } from "./game.ts";
 import { Kernel } from "./kernel.ts";
-import type { Chat } from "./ai.ts";
+import { type Chat, chatRoute, outputLimit } from "./ai.ts";
+import type { Routing } from "./models.ts";
 import { type AgentBridge, agentBridge } from "./agent.ts";
 
 export interface Platform {
@@ -24,6 +25,7 @@ export interface Platform {
   instance: string;
   zone: string;
   chat: Chat;
+  routing?: Routing;
   listModels: () => Promise<unknown>;
   verify: (token: string) => Promise<boolean>;
   issue: (
@@ -106,6 +108,18 @@ export async function connect() {
     instance,
     zone,
     listModels: () => buckyos.getAiccClient().listModels({ view: "use" }),
+    routing: {
+      list: () => buckyos.getAiccClient().listRoutingGroups(),
+      async resolve(group) {
+        const result = await buckyos.getAiccClient().routeResolve({
+          api_type: "llm",
+          ...chatRoute,
+          route_group: group,
+          estimated_output_tokens: outputLimit,
+        });
+        return result.selected_exact_model;
+      },
+    },
     chat: (request) =>
       "exact_model" in request
         ? buckyos.getAiccClient().chatCompletionsCreate(request)

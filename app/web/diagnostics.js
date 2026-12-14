@@ -102,13 +102,28 @@ const line = (item) => {
     item.text;
 };
 const duration = (n) => Number.isFinite(n) ? String(n) : "—";
+export function changedRoute(ai, result) {
+  return !!(ai?.planned && result?.model && (ai.planned !== result.model ||
+    result.providerTag && result.providerTag !== ai.plannedProvider));
+}
 export function aiLabel(ai) {
   const time = Number.isFinite(ai.callMs)
     ? " · " + Math.round(ai.callMs) + " ms"
     : "";
-  if (ai.source === "aicc") return "AICC 选点" + time;
+  if (ai.source === "aicc") {
+    return "AICC 选点" + time +
+      (changedRoute(ai, ai) ? " · 实际路由与预检不同" : "");
+  }
   if (ai.source === "tactic") {
-    return ai.reason === "win" ? "规则制胜" : "规则防守";
+    return {
+      win: "规则制胜",
+      block: "规则防守",
+      fork: "制造双胜点",
+      force: "连续冲四",
+      guard: "防活四或双四",
+      guard_chain: "防连续冲四",
+      delay: "延缓败局",
+    }[ai.reason] ?? "规则防守";
   }
   if (ai.source === "local") return "本地选点";
   const why = {
@@ -274,6 +289,15 @@ function inspect(item, button) {
     const ai = trace.ai;
     notes.unshift(aiLabel(ai));
     const reply = ai.late ?? ai;
+    if (ai.groupTag) {
+      notes.push(
+        "策略组 #" + ai.groupTag + " · 预检 " + ai.planned +
+          (Number.isFinite(ai.routeMs) ? " · " + ai.routeMs + " ms" : ""),
+      );
+    }
+    if ((ai.late || ai.source !== "aicc") && changedRoute(ai, reply)) {
+      notes.push("实际路由与预检不同");
+    }
     if (ai.requested && ai.requested !== reply.model) {
       notes.push("指定 " + ai.requested);
     }

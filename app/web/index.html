@@ -246,14 +246,21 @@
             <h3><svg><use href="#spark"/></svg>系统 AI</h3>
             <button id="compareModels" aria-haspopup="dialog">实战对比 <span aria-hidden="true">↗</span></button>
           </div>
-          <div class="modelSelect">
-            <label for="aiModel">对战模型</label>
-            <select id="aiModel" aria-describedby="modelHint"><option value="">跟随系统 · llm.chat</option></select>
-            <button id="refreshModels" aria-label="刷新模型列表" title="刷新模型列表"><svg><use href="#restart"/></svg></button>
+          <div id="aiMode" role="group" aria-label="模型选择方式">
+            <button data-route="system" aria-pressed="true">跟随系统</button>
+            <button data-route="group" aria-pressed="false">策略组</button>
+            <button data-route="manual" aria-pressed="false">手动指定</button>
           </div>
-          <p id="modelHint" role="status"></p>
-          <label for="aiEffort">推理级别</label>
-          <select id="aiEffort" disabled><option>跟随系统</option></select>
+          <div id="modelSelect" class="modelSelect" hidden>
+            <label for="aiGroup">策略组</label>
+            <select id="aiGroup" aria-describedby="modelHint"></select>
+            <label for="aiModel">对战模型</label>
+            <select id="aiModel" aria-describedby="modelHint"></select>
+            <button id="refreshModels" aria-label="刷新列表" title="刷新列表"><svg><use href="#restart"/></svg></button>
+          </div>
+          <p id="modelHint" role="status">按 AI 中心为五子棋设置的「对话」用途选模型。</p>
+          <label for="aiEffort" hidden>推理级别</label>
+          <select id="aiEffort" disabled hidden></select>
           <label for="aiWait">AI 等待上限</label>
           <select id="aiWait" aria-describedby="aiWaitHint">
             <option value="15000">15 秒</option>

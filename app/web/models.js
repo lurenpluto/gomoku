@@ -42,81 +42,221 @@ function choices(models) {
   );
 }
 
+const groupLabels = new Map();
+export function groupLabel(tag) {
+  const name = groupLabels.get(tag);
+  return (name ? name + " · " : "") + "#" + tag;
+}
+
+function roomChoice(room, fallback, replace = false) {
+  let games;
+  try {
+    games = JSON.parse(preference("aiRoomChoices") || "[]").filter((item) =>
+      item?.expires > Date.now() && typeof item.value === "string"
+    );
+  } catch {
+    games = [];
+  }
+  const saved = games.find((item) => item.id === room.id);
+  const value = replace || !saved ? fallback : saved.value;
+  preference(
+    "aiRoomChoices",
+    JSON.stringify([
+      { id: room.id, expires: room.expires, value },
+      ...games.filter((item) => item.id !== room.id).slice(0, 63),
+    ]),
+  );
+  return value;
+}
+
 export function setupModels(api, current) {
-  const model = $("aiModel"), effort = $("aiEffort"), hint = $("modelHint");
-  let selected = preference("aiModel") || "";
-  let groups = [], loading = false, loaded = false;
+  const buttons = [...$("aiMode").children];
+  const group = $("aiGroup"),
+    model = $("aiModel"),
+    effort = $("aiEffort"),
+    hint = $("modelHint");
+  let mode, selected;
+  function decode(value) {
+    mode = value.startsWith("group:") ? "group" : value ? "manual" : "system";
+    selected = mode === "group"
+      ? value.slice(6)
+      : value === "manual:"
+      ? ""
+      : value;
+  }
+  function encode() {
+    return mode === "group"
+      ? "group:" + selected
+      : mode === "manual"
+      ? selected || "manual:"
+      : "";
+  }
+  decode(preference("aiModel") || "");
+  let families = [],
+    routes = [],
+    loading = false,
+    loaded = false,
+    failed = false,
+    requestId = 0;
+  function populate(select, items, label) {
+    select.replaceChildren();
+    const chosen = items.findIndex((item) => item.active);
+    const missing = selected && chosen < 0;
+    const placeholder = loading
+      ? "正在读取…"
+      : missing
+      ? "上次选择暂不可用"
+      : "请选择" + label;
+    select.add(
+      new Option(placeholder, missing ? "missing" : "", false, chosen < 0),
+    );
+    select.options[0].disabled = true;
+    items.forEach((item, index) =>
+      select.add(new Option(item.label, String(index), false, index === chosen))
+    );
+    select.disabled = loading || !items.length;
+  }
   function configure() {
-    model.replaceChildren(new Option("跟随系统 · llm.chat", ""));
-    for (const [index, group] of groups.entries()) {
-      const duplicate = groups.some((other) =>
-        other !== group &&
-        other.name === group.name && other.profile === group.profile
-      );
-      const label = [group.name, group.profile, duplicate && "#" + group.tag]
-        .filter(Boolean);
-      model.add(new Option(label.join(" · "), String(index)));
-      if (group.variants.some((v) => v.id === selected)) {
-        model.value = String(index);
-      }
+    for (const button of buttons) {
+      button.setAttribute("aria-pressed", button.dataset.route === mode);
     }
-    if (selected && !model.value) {
-      const missing = new Option("上次选择暂不可用", "missing", false, true);
-      missing.disabled = true;
-      model.add(missing);
+    for (const field of [group, model, effort]) {
+      field.hidden =
+        field.labels[0].hidden =
+          mode !== (field === group ? "group" : "manual");
     }
-    const group = groups[model.value];
+    $("modelSelect").hidden = mode === "system";
+    $("refreshModels").disabled = loading;
     effort.replaceChildren();
-    if (group) {
-      for (const { id, level } of group.variants) {
-        effort.add(new Option(levels[level], id, false, id === selected));
+    effort.disabled = true;
+    if (mode === "system") {
+      hint.textContent =
+        "使用 AI 中心为五子棋设置的「对话」路由，未分配时沿用个人默认。";
+      return;
+    }
+    const usingGroup = mode === "group";
+    const label = usingGroup ? "策略组" : "模型";
+    if (usingGroup) {
+      populate(
+        group,
+        routes.map((r) => ({
+          label: r.name + " · #" + r.id.slice(0, 8),
+          active: r.id === selected,
+        })),
+        label,
+      );
+    } else {
+      populate(
+        model,
+        families.map((family) => {
+          const duplicate = families.some((other) =>
+            other !== family && other.name === family.name &&
+            other.profile === family.profile
+          );
+          return {
+            label: [family.name, family.profile, duplicate && "#" + family.tag]
+              .filter(Boolean).join(" · "),
+            active: family.variants.some((v) => v.id === selected),
+          };
+        }),
+        label,
+      );
+    }
+    if (loading) hint.textContent = "正在读取" + label + "…";
+    else if (failed) {
+      hint.textContent = "无法读取" + label + "列表，请刷新或选择跟随系统。";
+    } else if (usingGroup) {
+      const item = routes[group.value];
+      if (item?.model) {
+        const { name, level } = parts(item.model);
+        hint.textContent = "对话 · " + name + " · " + levels[level] +
+          "。本局按组请求，系统绑定保持不变。";
+      } else if (item) {
+        hint.textContent = "这组未指定「对话」模型，将沿用应用或个人设置。";
+      } else if (!routes.length) {
+        hint.textContent =
+          "暂无可选策略组。请在 AI 中心 → 路由管理中建组，设置「对话」模型后刷新。";
+      } else {
+        hint.textContent = selected
+          ? "策略组已变更或删除，请重新选择。"
+          : "选择 AI 中心已有的策略组，模型和推理级别由组内设置决定。";
       }
     } else {
-      effort.add(new Option(selected ? "暂无可用级别" : "跟随系统", ""));
+      const family = families[model.value];
+      if (family) {
+        for (const { id, level } of family.variants) {
+          effort.add(new Option(levels[level], id, false, id === selected));
+        }
+        effort.disabled = effort.options.length < 2;
+        hint.textContent = "服务 #" + family.tag + " · " +
+          (family.variants.length > 1 ? "可切换推理级别" : "仅提供当前级别");
+      } else {
+        hint.textContent = selected
+          ? "请重新选择模型，或改为跟随系统。"
+          : families.length
+          ? "高级选项，直接请求指定模型和推理级别。"
+          : "没有可手选的结构化输出模型，仍可使用系统路由。";
+      }
     }
-    effort.disabled = effort.options.length < 2;
-    hint.textContent = group
-      ? "服务 #" + group.tag + " · " +
-        (group.variants.length > 1 ? "可切换推理级别" : "仅提供当前级别")
-      : selected
-      ? "请重新选择模型，或改为跟随系统。"
-      : groups.length
-      ? "由系统路由选点。可手动选择支持 JSON Schema 的模型。"
-      : "没有可手选的结构化输出模型，仍可使用系统路由。";
   }
   function choose(id) {
     selected = id;
-    preference("aiModel", selected);
+    const value = encode();
+    preference("aiModel", value);
+    if (current()?.ai) roomChoice(current(), value, true);
     configure();
   }
+  group.onchange = () => choose(routes[group.value].id);
   model.onchange = () => {
-    const variants = groups[model.value]?.variants ?? [];
+    const variants = families[model.value]?.variants ?? [];
     const initial = variants.find((v) => v.level === "native") ??
       variants.find((v) => v.level === "medium") ?? variants[0];
     choose(initial?.id ?? "");
   };
   effort.onchange = () => choose(effort.value);
   async function load() {
-    if (loading) return;
-    loading = true;
-    $("refreshModels").disabled = true;
-    hint.textContent = "正在读取可用模型…";
+    const serial = ++requestId;
+    routes = [];
+    families = [];
+    loaded = failed = false;
+    loading = mode !== "system";
+    configure();
+    if (!loading) return;
     try {
-      groups = choices((await api("/api/rooms/models")).models);
+      const result = await api(
+        mode === "group" ? "/api/rooms/groups" : "/api/rooms/models",
+      );
+      if (serial !== requestId) return;
+      if (mode === "group") {
+        routes = result.groups;
+        groupLabels.clear();
+        for (const route of routes) {
+          groupLabels.set(route.id.slice(0, 8), route.name);
+        }
+      } else families = choices(result.models);
       loaded = true;
-      configure();
     } catch {
-      groups = [];
-      loaded = false;
-      configure();
-      hint.textContent = "无法读取模型列表，请刷新或选择跟随系统。";
+      if (serial === requestId) failed = true;
     } finally {
-      loading = false;
-      $("refreshModels").disabled = false;
+      if (serial === requestId) {
+        loading = false;
+        configure();
+      }
     }
   }
+  for (const button of buttons) {
+    button.onclick = () => {
+      if (mode === button.dataset.route) return;
+      mode = button.dataset.route;
+      choose("");
+      void load();
+    };
+  }
+  configure();
   $("diagnostic").addEventListener("click", () => {
-    if (!$("waitSetting").hidden && !loaded) void load();
+    if (!$("waitSetting").hidden && !loading && (!loaded || mode === "group")) {
+      void load();
+    }
   });
   $("refreshModels").onclick = load;
   const report = $("modelReport");
@@ -151,12 +291,25 @@ export function setupModels(api, current) {
   $("refreshStats").onclick = () =>
     compare($("currentGame").getAttribute("aria-pressed") === "true");
   return {
-    restore() {
-      if (selected && !loaded) void load();
+    restore(room) {
+      const previous = encode();
+      const value = roomChoice(room, previous);
+      decode(value);
+      if (
+        previous !== value ||
+        (mode !== "system" && !loading && (!loaded || mode === "group"))
+      ) void load();
     },
-    selected: () => selected,
-    blocked: () =>
-      selected && (loading || !loaded || model.value === "missing"),
+    selection() {
+      if (mode === "system") return {};
+      if (!loaded || !selected || loading) return;
+      if (mode === "group") {
+        return routes[group.value]?.id === selected
+          ? { aiGroup: selected }
+          : undefined;
+      }
+      return effort.value === selected ? { aiModel: selected } : undefined;
+    },
   };
 }
 
@@ -170,11 +323,27 @@ function renderRow(row) {
     return child;
   };
   const card = node("article"), head = node("div"), numbers = node("dl");
-  const { name, level } = parts(row.model ?? row.requested ?? "跟随系统");
+  const { name, level } = parts(
+    row.model ?? row.requested ?? row.planned ?? "跟随系统",
+  );
   if (!row.model) card.classList.add("unconfirmed");
   head.append(
-    node("strong", row.model ? name : "请求 · " + name),
-    node("span", row.model || row.requested ? levels[level] : "系统路由"),
+    node(
+      "strong",
+      row.groupTag
+        ? "策略组 · #" + row.groupTag
+        : row.model
+        ? name
+        : "请求 · " + name,
+    ),
+    node(
+      "span",
+      row.groupTag
+        ? "预检 · " + name
+        : row.model || row.requested
+        ? levels[level]
+        : "系统路由",
+    ),
   );
   const tag = row.providerTag ? " · #" + row.providerTag : "";
   const meta = row.model ? row.games + " 局" : "未确认实际模型";

@@ -1,4 +1,5 @@
-import { aiLabel, mergeLate } from "./diagnostics.js";
+import { aiLabel, changedRoute, mergeLate } from "./diagnostics.js";
+import { groupLabel } from "./models.js";
 
 const $ = (id) => document.getElementById(id);
 export const coord = (p) =>
@@ -181,9 +182,22 @@ function renderReport() {
     if (waiting) li.className = "waiting";
     steps.append(li);
   }
-  step("规则筛选", "检查五连与防守，保留 " + choices.length + " 个候选点");
+  step("规则筛选", "检查攻防，保留 " + choices.length + " 个候选点");
+  if (ai?.source === "tactic") {
+    step("本地战术", aiLabel(ai) + " · 未调用模型");
+  }
   if (called) {
     const requested = entry.requested ?? ai?.requested;
+    const route = pending ? entry : ai;
+    if (route?.groupTag) {
+      step(
+        "请求策略组 · " + groupLabel(route.groupTag),
+        "预检 · " + route.planned + (Number.isFinite(route.routeMs)
+          ? " · " + route.routeMs + " ms"
+          : "") +
+          (changedRoute(route, outcome) ? " · 实际路由与预检不同" : ""),
+      );
+    }
     step(
       requested ? "指定模型 · " + requested : "AICC · llm.chat",
       outcome?.model
@@ -276,6 +290,9 @@ export function refreshAnalysis() {
         ply: state.moves.length + 1,
         pending: true,
         requested: analysis.current.requested,
+        groupTag: analysis.current.groupTag,
+        routeMs: analysis.current.routeMs,
+        planned: analysis.current.planned,
         choices: analysis.current.choices,
       });
     }

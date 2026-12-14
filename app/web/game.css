@@ -576,6 +576,7 @@ select {
   color: var(--gold);
 }
 #opponents,
+#aiMode,
 #channels {
   display: grid;
   grid-template-columns: 1fr 1.32fr 1.14fr;
@@ -584,6 +585,11 @@ select {
   border-radius: 10px;
   margin-top: 13px;
   padding: 4px;
+}
+#aiMode {
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  margin: 3px 0;
 }
 #opponents {
   grid-template-columns: 1fr 1fr;
@@ -607,6 +613,7 @@ select {
   color: var(--gold);
 }
 #opponents button,
+#aiMode button,
 #channels button {
   height: 34px;
   color: var(--muted);
@@ -615,10 +622,12 @@ select {
   font-weight: 500;
 }
 #opponents button:hover,
+#aiMode button:hover,
 #channels button:hover {
   color: white;
 }
 #opponents [aria-pressed=true],
+#aiMode [aria-pressed=true],
 #channels [aria-pressed=true] {
   color: #f3d29c;
   background: #37504a;
@@ -1085,7 +1094,7 @@ dialog form {
 #undoSetting,
 #waitSetting {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0,1fr) auto;
   row-gap: 7px;
   align-items: center;
   font-size: 14px;
@@ -1106,6 +1115,7 @@ dialog form {
   padding: 6px 10px;
 }
 #telemetry #modelHint {
+  overflow-wrap: anywhere;
   margin: 0;
   color: var(--muted);
 }
@@ -1122,6 +1132,7 @@ dialog form {
   gap: 9px;
   align-items: center;
 }
+#aiGroup,
 #aiModel {
   text-overflow: ellipsis;
   padding: 8px;
@@ -1303,6 +1314,7 @@ dialog form {
   list-style: none;
 }
 #steps li {
+  overflow-wrap: anywhere;
   position: relative;
   padding: 0 0 11px 17px;
   border-left: 1px solid #77ac9966;

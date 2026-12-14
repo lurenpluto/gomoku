@@ -185,6 +185,7 @@ export type Command = {
   point?: number;
   aiWaitMs?: number;
   aiModel?: string;
+  aiGroup?: string;
 };
 export function play(room: Room, player: Actor, input: Command) {
   const me = seat(room, player);

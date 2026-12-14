@@ -2,13 +2,44 @@ import { createHash } from "node:crypto";
 import type { buckyos } from "./sdk.ts";
 import type { Room } from "./game.ts";
 import { modelInfo } from "./models.ts";
+import { shortlist } from "./tactics.ts";
 
-type Client = ReturnType<typeof buckyos.getAiccClient>;
+export { shortlist };
+
+export type Client = ReturnType<typeof buckyos.getAiccClient>;
 export type Chat = (
   request: Parameters<
     Client["helperLlmChat"] | Client["chatCompletionsCreate"]
   >[0],
 ) => ReturnType<Client["helperLlmChat"]>;
+export const chatRoute = {
+  logical_model: "llm.chat",
+  requirements: { json_schema: true },
+  disable: { web_search: true },
+} as const;
+export const outputLimit = 192;
+export type Target = { exact: string } | {
+  group: string;
+  tag: string;
+  routeMs: number;
+  planned: string;
+};
+
+export function selection(target?: Target) {
+  if (!target) return {};
+  if ("exact" in target) {
+    const item = modelInfo(target.exact);
+    return { requested: item?.model, requestedProvider: item?.providerTag };
+  }
+  const item = modelInfo(target.planned);
+  return {
+    groupTag: target.tag,
+    routeMs: target.routeMs,
+    planned: item?.model,
+    plannedProvider: item?.providerTag,
+  };
+}
+
 const intentions = ["进攻", "防守", "连接", "牵制", "布局"];
 export type Decision = {
   source: "aicc" | "tactic" | "local" | "fallback";
@@ -18,6 +49,10 @@ export type Decision = {
   providerTag?: string;
   requested?: string;
   requestedProvider?: string;
+  groupTag?: string;
+  planned?: string;
+  plannedProvider?: string;
+  routeMs?: number;
   inputTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -25,62 +60,23 @@ export type Decision = {
   totalTokens?: number;
 };
 
-export function shortlist(moves: number[]) {
-  const board = new Uint8Array(225);
-  moves.forEach((p, i) => board[p] = 1 + i % 2);
-  const score = new Int32Array(225);
-  const win = new Set<number>(), block = new Set<number>();
-  for (let first = 0; first < 225; first++) {
-    const x = first % 15, y = Math.floor(first / 15);
-    for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
-      if (x + dx * 4 < 0 || x + dx * 4 >= 15 || y + dy * 4 >= 15) continue;
-      let black = 0, white = 0;
-      const empty: number[] = [];
-      for (let offset = 0; offset < 5; offset++) {
-        const p = first + (dy * 15 + dx) * offset;
-        if (board[p] === 1) black++;
-        else if (board[p] === 2) white++;
-        else empty.push(p);
-      }
-      if (black && white) continue;
-      for (const p of empty) {
-        if (white === 4) win.add(p);
-        if (black === 4) block.add(p);
-        score[p] += [0, 2, 20, 300, 5000][white] + [0, 1, 18, 250, 4500][black];
-      }
-    }
-  }
-  const center = (p: number) =>
-    (p % 15 - 7) ** 2 + (Math.floor(p / 15) - 7) ** 2;
-  const forced = win.size ? win : block;
-  const options = forced.size
-    ? [...forced]
-    : Array.from(board.keys()).filter((p) => !board[p]);
-  const choices = options.sort((a, b) =>
-    score[b] - score[a] || center(a) - center(b)
-  ).slice(0, 8);
-  return {
-    choices,
-    tactic: win.size ? "win" : block.size ? "block" : undefined,
-  };
-}
-
 function request(
   room: Room,
   choices: number[],
-  exact?: string,
+  target?: Target,
 ): Parameters<Chat>[0] {
   return {
-    ...(exact ? { exact_model: exact, web_search: false } : {
-      logical_model: "llm.chat",
-      requirements: { json_schema: true },
-      disable: { web_search: true },
-    }),
+    ...(target && "exact" in target
+      ? { exact_model: target.exact, web_search: false }
+      : {
+        ...chatRoute,
+        ...(target && { route_group: target.group }),
+      }),
     execution_mode: "immediate",
     idempotency_key: createHash("sha256").update(
       "gomoku:" + room.id + ":" + room.revision,
     ).digest("hex"),
-    max_output_tokens: 192,
+    max_output_tokens: outputLimit,
     messages: [{
       role: "user",
       content: [{
@@ -160,12 +156,12 @@ async function ask(
   chat: Chat,
   choices: number[],
   start: number,
-  exact?: string,
+  target?: Target,
 ): Promise<Choice> {
   const point = choices[0];
   const ai: Decision = { source: "fallback" };
   try {
-    const result = await chat(request(room, choices, exact));
+    const result = await chat(request(room, choices, target));
     const usage = result.usage;
     ai.inputTokens = count(usage?.input_tokens);
     ai.outputTokens = count(usage?.output_tokens);
@@ -215,7 +211,7 @@ export async function decide(
   signal?: AbortSignal,
   timeoutMs = 15000,
   onLate?: (answer: Choice) => void,
-  exact?: string,
+  target?: Target,
 ): Promise<Choice> {
   const { choices, tactic } = shortlist(room.moves);
   const point = choices[0];
@@ -230,13 +226,11 @@ export async function decide(
     ? undefined
     : setTimeout(() => interrupted.resolve("timeout"), timeoutMs);
   try {
-    const target = modelInfo(exact);
-    const selection = target &&
-      { requested: target.model, requestedProvider: target.providerTag };
-    const pending = ask(room, chat, choices, start, exact);
+    const selected = selection(target);
+    const pending = ask(room, chat, choices, start, target);
     const result = await Promise.race([pending, interrupted.promise]);
     if (typeof result !== "string") {
-      Object.assign(result.ai, selection);
+      Object.assign(result.ai, selected);
       return result;
     }
     if (result === "timeout" && onLate) {
@@ -248,7 +242,7 @@ export async function decide(
       point,
       ai: {
         source: "fallback",
-        ...selection,
+        ...selected,
         reason: result,
         callMs: Math.round((performance.now() - start) * 100) / 100,
       },

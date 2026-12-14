@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Choice, Decision } from "./ai.ts";
+import type { Choice, Client, Decision } from "./ai.ts";
 import type { Room } from "./game.ts";
 
 const digest = (text: string) =>
@@ -48,6 +48,33 @@ export function catalog(value: unknown) {
   return { entries, models };
 }
 
+export type Routing = {
+  list: Client["listRoutingGroups"];
+  resolve: (id: string) => Promise<string>;
+};
+
+export async function groupCatalog(routing: Routing) {
+  const { groups } = await routing.list();
+  const entries = new Map<string, { group: string; configured?: string }>();
+  const options = [];
+  for (const group of groups) {
+    if (
+      !group || typeof group.group_id !== "string" || !group.group_id.trim() ||
+      typeof group.name !== "string" || !group.name.trim() ||
+      !Number.isSafeInteger(group.version)
+    ) continue;
+    const id = digest(JSON.stringify([group.group_id, group.version]));
+    if (entries.has(id)) continue;
+    const cell = group.usecases?.["llm.chat"]?.model;
+    const configured = typeof cell === "string" ? cell : cell?.value;
+    const info = modelInfo(configured);
+    if (cell !== undefined && !info?.providerTag) continue;
+    entries.set(id, { group: group.group_id, configured });
+    options.push({ id, name: group.name, model: info?.model });
+  }
+  return { entries, groups: options };
+}
+
 type Sample = { ai: Decision; late?: Choice };
 type Match = {
   room: Room;
@@ -58,6 +85,8 @@ function group(result: Decision, original: Decision) {
   return {
     model: result.model,
     requested: !result.model ? original.requested : undefined,
+    groupTag: !result.model ? original.groupTag : undefined,
+    planned: !result.model ? original.planned : undefined,
     providerTag: result.model ? result.providerTag : original.requestedProvider,
     games: 0,
     wins: 0,
@@ -94,9 +123,14 @@ export function compareModels(matches: Iterable<Match>) {
       if (ai.callMs === undefined) continue;
       const result = late?.ai ?? ai;
       const key = JSON.stringify(
-        result.model
-          ? [result.model, result.providerTag]
-          : [null, ai.requested, ai.requestedProvider],
+        result.model ? [result.model, result.providerTag] : [
+          null,
+          ai.requested,
+          ai.requestedProvider,
+          ai.groupTag,
+          ai.planned,
+          ai.plannedProvider,
+        ],
       );
       const row = groups.get(key) ?? group(result, ai);
       groups.set(key, row);

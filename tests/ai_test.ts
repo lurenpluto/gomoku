@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { type Chat, decide, type Decision, shortlist } from "../app/ai.ts";
 import { computer, create, join, play, type Room, seat } from "../app/game.ts";
+import type { Routing } from "../app/models.ts";
 import { development } from "../dev.ts";
 import { delay, serve } from "./support.ts";
 
@@ -46,11 +47,95 @@ Deno.test("AI 四向补缺、优先制胜、封堵黑棋且不跨行", async () 
       tactic: "block",
     });
   }
-  assert.equal(shortlist([12, 111, 13, 126, 14, 141, 15]).tactic, undefined);
+  assert.equal(shortlist([12, 111, 13, 128, 14, 141, 15]).tactic, undefined);
+  assert.equal(shortlist([12, 111, 13, 126, 14, 141, 15]).tactic, "fork");
   const crowded = Array.from({ length: 225 }, (_, i) => i).filter((p) =>
     p !== 217
   );
   assert.deepEqual(shortlist(crowded).choices, [217]);
+});
+
+function points(line: string) {
+  return line.split(" ").map((p) => p.charCodeAt(0) - 65 + (Number(p.slice(1)) - 1) * 15);
+}
+
+const replay = points("H8 H7 G9 F10 I9 H9 G7 G8 H10 F6 J10 K11 I10 K10 I7 I8 J9 K9 K8 K12 K13");
+
+Deno.test("AI 四向活三、跳三、边线和双四按不同胜点判断", () => {
+  for (const d of [1, 14, 15, 16]) {
+    const stones = [112 - d, 112, 112 + d];
+    const ends = new Set([112 - 2 * d, 112 + 2 * d]);
+    const threat = shortlist([stones[0], 0, stones[1], 14, stones[2]]);
+    assert.equal(threat.tactic, "guard");
+    assert.deepEqual(new Set(threat.choices), ends);
+    const attack = shortlist([0, stones[0], 14, stones[1], 224, stones[2], 210]);
+    assert.equal(attack.tactic, "fork");
+    assert.deepEqual(new Set(attack.choices), ends);
+  }
+  assert.equal(shortlist(points("A1 O1 B1 O3 C1")).tactic, undefined);
+  assert.deepEqual(shortlist(points("A1 E8 O15 G8 E1 H8 C14")), {
+    tactic: "fork", choices: points("F8"),
+  });
+  assert.deepEqual(new Set(shortlist(points("G8 A1 I8 B3 J8")).choices), new Set(points("F8 H8 K8")));
+  const cross = points("D8 E8 H4 F8 A1 G8 O1 H5 A15 H6 O15 H7 C3");
+  assert.deepEqual(shortlist(cross), { tactic: "fork", choices: points("H8") });
+});
+
+Deno.test("复盘实战分支：防活三、防连续冲四、抢先成活四和延缓败局均不调用 AICC", async () => {
+  const room = whiteTurn();
+  let calls = 0;
+  for (const [moves, reason, first] of [
+    [replay.slice(0, 7), "guard", "F6"],
+    [[...replay.slice(0, 16), ...points("F8")], "fork", "J9"],
+    [replay.slice(0, 17), "guard_chain", "J6"],
+    [replay, "delay", "H11"],
+  ] as const) {
+    room.moves = moves.slice();
+    const result = await decide(room, () => {
+      calls++;
+      throw Error();
+    });
+    assert.deepEqual(result, { point: points(first)[0], ai: { source: "tactic", reason } });
+    assert.deepEqual(room.moves, moves);
+  }
+  assert.equal(calls, 0);
+  assert.deepEqual(shortlist(replay.slice(0, 7)).choices, points("F6 J10"));
+  assert.ok(!shortlist(replay.slice(0, 17)).choices.includes(points("K9")[0]));
+  assert.deepEqual(shortlist(replay).choices, points("H11 L7"));
+  assert.deepEqual(shortlist(replay.slice(0, 19)).choices, points("K13 K12"));
+});
+
+Deno.test("AI 连续冲四只在逐次应对反冲后仍可制造两个胜点时接管", async () => {
+  const room = whiteTurn();
+  room.moves = [224, ...replay.slice(0, 18)];
+  const counter = [...room.moves, ...points("A1 K3 C1 K4 E2 K6")];
+  assert.deepEqual(shortlist(counter), { tactic: "guard", choices: points("K5") });
+  assert.deepEqual(
+    new Set(shortlist([...counter, ...points("J6 K5")]).choices),
+    new Set(points("K2 K7")),
+  );
+  for (const [white, black] of [["J6", "K5"], ["J8", "J7"]]) {
+    const move = await decide(room);
+    assert.equal(move.ai.reason, "force");
+    assert.equal(move.point, points(white)[0]);
+    play(room, computer, { type: "move", revision: room.revision, point: move.point });
+    play(room, { id: room.host, owner: true }, {
+      type: "move", revision: room.revision, point: points(black)[0],
+    });
+  }
+  const fork = await decide(room);
+  assert.equal(fork.ai.reason, "fork");
+  assert.equal(fork.point, points("K7")[0]);
+  for (const [block, win] of [["G11", "L6"], ["L6", "G11"]]) {
+    const branch = structuredClone(room);
+    play(branch, computer, { type: "move", revision: branch.revision, point: fork.point });
+    play(branch, { id: branch.host, owner: true }, {
+      type: "move", revision: branch.revision, point: points(block)[0],
+    });
+    assert.ok(shortlist(branch.moves).choices.includes(points(win)[0]));
+    play(branch, computer, { type: "move", revision: branch.revision, point: points(win)[0] });
+    assert.equal(branch.winner, "white");
+  }
 });
 
 Deno.test("AI 使用受限候选、幂等键和脱敏统计，保留模型选择的非首选位置", async () => {
@@ -169,6 +254,7 @@ function installed(
   chat: Chat,
   onVerify?: () => void,
   listModels: () => Promise<unknown> = () => Promise.resolve({ models: [] }),
+  routing?: Routing,
 ) {
   const { rooms, kernel } = development();
   const server = serve({
@@ -179,6 +265,7 @@ function installed(
       instance: "game@alice",
       zone: "test.invalid",
       listModels,
+      routing,
       chat,
       verify: () => {
         onVerify?.();
@@ -209,6 +296,27 @@ function installed(
     ),
   };
 }
+
+Deno.test("升级后回看旧模型选点保留原候选，新战术只展示筛选后的点", async () => {
+  const { owner, rooms, close } = installed(() => {
+    throw Error("读取详情不能调用模型");
+  });
+  try {
+    for (const source of ["aicc", "tactic"] as const) {
+      const room = whiteTurn();
+      room.host = "alice";
+      room.revision = 9;
+      room.moves = [...replay.slice(0, 7), points(source === "aicc" ? "G8" : "F6")[0]];
+      rooms.put(room, Date.now(), source === "aicc" ? { source, callMs: 19605 } : { source, reason: "guard" });
+      const { analysis } = await owner("/" + room.id + "/analysis");
+      const [turn] = analysis.turns;
+      assert.equal(turn.ply, 8);
+      assert.deepEqual(turn.choices, points(source === "aicc" ? "F6 J10 E5 K11 G8 G10 G6 G11" : "F6 J10"));
+    }
+  } finally {
+    await close();
+  }
+});
 
 Deno.test("手动模型仅限目录中支持结构化输出的选项，清单变更不提交错误的黑棋", async () => {
   const exact = "local/stone-7b:reasoning-low@private-device";
@@ -313,6 +421,191 @@ Deno.test("手动模型仅限目录中支持结构化输出的选项，清单变
     assert.ok(
       "logical_model" in calls[1] && calls[1].logical_model === "llm.chat",
     );
+  } finally {
+    await close();
+  }
+});
+
+const routeId = "private-route-1";
+const routedModel = "small:reasoning-low@private-provider";
+function routeEntry(version = 1) {
+  return {
+    group_id: routeId,
+    name: "测试对话组",
+    version,
+    updated_at_ms: 123,
+    usecases: { "llm.chat": { model: { value: routedModel } } },
+    app_ids: ["private-app"],
+  };
+}
+
+Deno.test("仅房主可选组，按手传递组而非精确模型，回局诊断保留预检与实际结果", async () => {
+  const gate = Promise.withResolvers<Result>();
+  const calls: Parameters<Chat>[0][] = [];
+  const { owner, guest, close } = installed(
+    (q) => {
+      calls.push(q);
+      return gate.promise;
+    },
+    undefined,
+    undefined,
+    {
+      list: () =>
+        Promise.resolve({
+          groups: [routeEntry(), routeEntry(), {
+            ...routeEntry(),
+            name: "继承",
+            group_id: "other",
+            usecases: {},
+          }],
+        }),
+      resolve: (id) => {
+        assert.equal(id, routeId);
+        return Promise.resolve(routedModel);
+      },
+    },
+  );
+  try {
+    await guest("/groups", undefined, 403);
+    const { groups } = await owner("/groups");
+    assert.equal(groups.length, 2);
+    const id = groups[0].id;
+    assert.match(id, /^[a-f0-9]{64}$/);
+    assert.equal(groups[0].name, "测试对话组");
+    assert.equal(groups[0].model, "small:reasoning-low");
+    assert.equal(groups[1].model, undefined);
+    assert.doesNotMatch(JSON.stringify(groups), /private|app_ids|group_id/);
+    const path = "/" + (await owner("", { opponent: "ai" })).state.id;
+    const input = { point: 112, type: "move", revision: 1, aiGroup: id };
+    await guest(path + "/play", input, 403);
+    await owner(path + "/play", input);
+    const pending = (await owner(path + "/analysis")).analysis.current;
+    assert.equal(pending.groupTag, id.slice(0, 8));
+    assert.equal(pending.planned, "small:reasoning-low");
+    assert.ok(Number.isFinite(pending.routeMs));
+    assert.equal(calls.length, 1);
+    const q = calls[0];
+    assert.ok("logical_model" in q && q.logical_model === "llm.chat");
+    assert.equal(q.route_group, routeId);
+    assert.equal(q.requirements?.json_schema, true);
+    assert.equal(q.disable?.web_search, true);
+    assert.ok(!("exact_model" in q));
+    assert.doesNotMatch(JSON.stringify(q.messages), /private|测试对话组/);
+    gate.resolve(
+      answer(JSON.stringify({ point: shortlist([112]).choices[0] })),
+    );
+    const { trace } = await owner(path + "?after=2");
+    assert.equal(trace.ai.groupTag, pending.groupTag);
+    assert.equal(trace.ai.planned, pending.planned);
+    assert.equal(trace.ai.routeMs, pending.routeMs);
+    assert.equal(trace.ai.model, "test-llm");
+    assert.equal(trace.ai.requested, undefined);
+    const data = await owner(path + "/analysis");
+    assert.deepEqual(data.analysis.turns[0].ai, trace.ai);
+    assert.doesNotMatch(
+      JSON.stringify({ data, pending, trace }),
+      /private|测试对话组|group_id/,
+    );
+    await owner(path + "/play", { point: 0, type: "move", revision: 3 });
+    assert.equal(calls.length, 2);
+    assert.ok(!("route_group" in calls[1]) && !("exact_model" in calls[1]));
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("策略组已删除、版本过期、预检偏离、目录故障或非法选择时不落子也不请求模型", async () => {
+  let groups = [routeEntry()],
+    model = routedModel,
+    reads = 0,
+    calls = 0,
+    offline = false;
+  const { owner, close } = installed(
+    () => {
+      calls++;
+      throw Error("unexpected");
+    },
+    undefined,
+    undefined,
+    {
+      list: () => {
+        reads++;
+        if (offline) throw Error("private");
+        return Promise.resolve({ groups });
+      },
+      resolve: () => {
+        if (!model) throw Error("private");
+        return Promise.resolve(model);
+      },
+    },
+  );
+  try {
+    const path = "/" + (await owner("", { opponent: "ai" })).state.id;
+    const id = (await owner("/groups")).groups[0].id;
+    const move = { type: "move", point: 112, revision: 1, aiGroup: id };
+    for (const aiGroup of [routeId, [], null, 2, {}, ""]) {
+      await owner(path + "/play", { ...move, aiGroup }, 400);
+    }
+    await owner(path + "/play", { ...move, aiModel: id }, 400);
+    await owner(path + "/play", { ...move, type: "end" }, 400);
+    assert.equal(reads, 1);
+    await owner(path + "/play", { ...move, aiGroup: "f".repeat(64) }, 400);
+    groups = [];
+    await owner(path + "/play", move, 400);
+    groups = [routeEntry(2)];
+    await owner(path + "/play", move, 400);
+    groups = [routeEntry()];
+    model = "wrong@private";
+    await owner(path + "/play", move, 400);
+    model = "";
+    const err = await owner(path + "/play", move, 503);
+    assert.doesNotMatch(JSON.stringify(err), /private/);
+    offline = true;
+    await owner("/groups", undefined, 503);
+    await owner(path + "/play", move, 503);
+    assert.deepEqual((await owner(path)).state.moves, []);
+    assert.equal(calls, 0);
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("预检在途时可结束对局，返回后重新核对版本", async () => {
+  const started = Promise.withResolvers<void>(),
+    done = Promise.withResolvers<string>();
+  let calls = 0;
+  const { owner, close } = installed(
+    () => {
+      calls++;
+      throw Error("unexpected");
+    },
+    undefined,
+    undefined,
+    {
+      list: () => Promise.resolve({ groups: [routeEntry()] }),
+      resolve: () => {
+        started.resolve();
+        return done.promise;
+      },
+    },
+  );
+  try {
+    const path = "/" + (await owner("", { opponent: "ai" })).state.id;
+    const aiGroup = (await owner("/groups")).groups[0].id;
+    const submit = owner(path + "/play", {
+      aiGroup,
+      point: 112,
+      type: "move",
+      revision: 1,
+    }, 409);
+    await started.promise;
+    await owner(path + "/play", { type: "end", revision: 1 });
+    done.resolve(routedModel);
+    await submit;
+    assert.equal(calls, 0);
+    const { state } = await owner(path);
+    assert.equal(state.winner, "ended");
+    assert.deepEqual(state.moves, []);
   } finally {
     await close();
   }

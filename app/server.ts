@@ -14,8 +14,14 @@ import {
   seat,
 } from "./game.ts";
 import { actor, callback, invite, type Platform } from "./platform.ts";
-import { decide, type Decision, shortlist } from "./ai.ts";
-import { catalog, modelInfo } from "./models.ts";
+import {
+  decide,
+  type Decision,
+  selection,
+  shortlist,
+  type Target,
+} from "./ai.ts";
+import { catalog, groupCatalog, modelInfo, type Routing } from "./models.ts";
 import {
   type AgentResult,
   beginTurn,
@@ -120,6 +126,42 @@ function wait(list: Set<Waiter>, kernel: boolean, signal: AbortSignal) {
   });
 }
 
+async function within<T>(operation: Promise<T>, timeoutMs: number) {
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => timeout.reject(Error("路由读取超时")),
+    timeoutMs,
+  );
+  try {
+    return await Promise.race([operation, timeout.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkGroup(routing: Routing, id: string): Promise<Target> {
+  const start = performance.now();
+  const { entries } = await groupCatalog(routing);
+  const entry = entries.get(id);
+  if (!entry) throw new Problem(400, "策略组已变更或不可用，请刷新并重新选择");
+  const planned = await routing.resolve(entry.group);
+  if (
+    !modelInfo(planned)?.providerTag ||
+    (entry.configured && entry.configured !== planned)
+  ) {
+    throw new Problem(
+      400,
+      "当前路由与策略组的对话模型不符，请检查 AI 中心或更换策略组",
+    );
+  }
+  return {
+    group: entry.group,
+    tag: id.slice(0, 8),
+    planned,
+    routeMs: ms(performance.now() - start),
+  };
+}
+
 export function makeApp(options: Options) {
   const { rooms, kernel, platform } = options;
   const bridge = platform?.agents;
@@ -134,24 +176,10 @@ export function makeApp(options: Options) {
   let closed = false;
   const thinking = new Map<
     string,
-    { controller: AbortController; requested?: string }
+    { controller: AbortController; selection: ReturnType<typeof selection> }
   >();
   let allowed = new Map<string, string>();
   let listing: Promise<ReturnType<typeof catalog>> | undefined;
-  async function loadCatalog() {
-    const timeout = Promise.withResolvers<never>();
-    const timer = setTimeout(
-      () => timeout.reject(Error("读取模型超时")),
-      10000,
-    );
-    try {
-      return catalog(
-        await Promise.race([platform!.listModels(), timeout.promise]),
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-  }
   const checks = new Set<Check>();
   const purge = setInterval(() => {
     for (const [id, move] of latest) {
@@ -250,7 +278,7 @@ export function makeApp(options: Options) {
     room: Room,
     recover = false,
     waitMs = 15000,
-    exact?: string,
+    target?: Target,
   ) {
     const { id, revision } = room;
     if (
@@ -258,7 +286,7 @@ export function makeApp(options: Options) {
       thinking.has(id)
     ) return;
     const controller = new AbortController();
-    thinking.set(id, { controller, requested: modelInfo(exact)?.model });
+    thinking.set(id, { controller, selection: selection(target) });
     const expiry = setTimeout(
       () => controller.abort(),
       Math.max(0, room.expires - Date.now()),
@@ -274,7 +302,7 @@ export function makeApp(options: Options) {
             rooms.late(id, room.moves.length + 1, answer, revision + 1);
           }
         },
-        exact,
+        target,
       );
       if (controller.signal.aborted) return;
       if (recover && ai.source === "local") {
@@ -321,6 +349,31 @@ export function makeApp(options: Options) {
   const monitor = bridge &&
     watchMoves(bridge, rooms, kernel, changed, agentMove);
 
+  async function preflight(id: string, identity: Actor, input: Command) {
+    if (input?.aiGroup === undefined) return;
+    const room = rooms.get(id);
+    seat(room, identity);
+    if (
+      !identity.owner || !platform?.routing || !isComputer(room) ||
+      input.type !== "move" || input.aiModel !== undefined ||
+      typeof input.aiGroup !== "string" || !/^[a-f0-9]{64}$/.test(input.aiGroup)
+    ) {
+      throw new Problem(400, "请选择一个有效的 AI 策略组");
+    }
+    if (
+      room.winner || room.revision !== input.revision ||
+      room.moves.length % 2 !== 0
+    ) {
+      throw new Problem(409, "棋局已更新，请重新确认");
+    }
+    try {
+      return await within(checkGroup(platform.routing, input.aiGroup), 5000);
+    } catch (error) {
+      if (error instanceof Problem) throw error;
+      throw new Problem(503, "无法核对策略组，请稍后重试或在设置中更换");
+    }
+  }
+
   function command(
     id: string,
     identity: Actor,
@@ -328,23 +381,25 @@ export function makeApp(options: Options) {
     transport: MoveTrace["transport"],
     verification: Verification | { ai: Decision } | { agent: AgentResult },
     start: number,
+    target?: Target,
   ) {
     const commitStart = performance.now();
     const room = rooms.get(id);
     if (identity.expires && identity.expires <= Date.now()) {
       throw new Problem(401, "请刷新登录");
     }
-    let waitMs, exact;
+    let waitMs;
     if (isComputer(room) && identity !== computer && input?.type === "move") {
       waitMs = input.aiWaitMs === undefined ? 15000 : input.aiWaitMs;
       if (![15000, 30000, 45000, 60000, 120000, 0].includes(waitMs)) {
         throw new Problem(400, "无效的 AI 等待上限");
       }
       if (input.aiModel !== undefined) {
-        exact = allowed.get(input.aiModel);
+        const exact = allowed.get(input.aiModel);
         if (!exact) {
           throw new Problem(400, "模型不可用，请在设置中刷新或选择跟随系统");
         }
+        target = { exact };
       }
     }
     play(room, identity, input);
@@ -379,7 +434,7 @@ export function makeApp(options: Options) {
     if (room.winner || input.type === "undo") {
       thinking.get(id)?.controller.abort();
       thinking.delete(id);
-    } else if (identity !== computer) void respond(room, false, waitMs, exact);
+    } else if (identity !== computer) void respond(room, false, waitMs, target);
     return room;
   }
 
@@ -429,18 +484,13 @@ export function makeApp(options: Options) {
       try {
         const start = performance.now();
         const { identity, verification } = await verify(id, player.auth);
+        const input = JSON.parse(event.data);
+        const target = await preflight(id, identity, input);
         if (socket.readyState === WebSocket.OPEN) {
-          command(
-            id,
-            identity,
-            JSON.parse(event.data),
-            "ws",
-            verification,
-            start,
-          );
+          command(id, identity, input, "ws", verification, start, target);
         }
       } catch (e) {
-        if (e instanceof Problem && [400, 409].includes(e.status)) {
+        if (e instanceof Problem && [400, 409, 503].includes(e.status)) {
           send(socket, rooms.get(id), player, e.message);
         } else if (socket.readyState === WebSocket.OPEN) {
           socket.close(4001, "reconnect");
@@ -509,18 +559,32 @@ export function makeApp(options: Options) {
     const action = match?.[2];
     if (get && action === "socket") return socketFor(req, id);
     const models = get && path === "/api/rooms/models";
+    const groups = get && path === "/api/rooms/groups";
     const agents = get && path === "/api/rooms/agents";
     const stats = get && path === "/api/rooms/stats";
-    if (!match && !models && !stats && !agents && path !== "/api/rooms") {
+    if (
+      !match && !models && !groups && !stats && !agents && path !== "/api/rooms"
+    ) {
       throw new Problem(404, "找不到资源");
     }
     if (req.headers.get("x-gomoku") !== "1") throw new Problem(403, "请求无效");
     const auth = async () =>
       platform ? await actor(req, platform) : options.developer(req);
     const { identity, verification } = await verify(id, auth);
-    if (models || stats || agents) {
+    if (models || groups || stats || agents) {
       if (!platform || !identity.owner) {
         throw new Problem(403, "仅对安装账号开放");
+      }
+      if (groups) {
+        if (platform.routing) {
+          try {
+            const result = await within(groupCatalog(platform.routing), 10000);
+            return reply({ groups: result.groups });
+          } catch {
+            throw new Problem(503, "暂时无法读取策略组，请刷新重试");
+          }
+        }
+        throw new Problem(503, "当前系统不支持策略组");
       }
       if (agents) {
         const list = await listAgents(bridge);
@@ -544,7 +608,9 @@ export function makeApp(options: Options) {
         });
       }
       try {
-        listing ??= loadCatalog().finally(() => listing = undefined);
+        listing ??= within(platform.listModels(), 10000).then(catalog).finally(
+          () => listing = undefined,
+        );
         const result = await listing;
         allowed = result.entries;
         return reply({ models: result.models });
@@ -689,11 +755,14 @@ export function makeApp(options: Options) {
       }
       const turns = rooms.analysis(authorized).map((entry) => ({
         ...entry,
-        choices: shortlist(authorized.moves.slice(0, entry.ply - 1)).choices,
+        choices: shortlist(
+          authorized.moves.slice(0, entry.ply - 1),
+          entry.ai.source === "tactic",
+        ).choices,
       }));
       const active = thinking.get(id);
       const current = active && !authorized.winner
-        ? { ...shortlist(authorized.moves), requested: active.requested }
+        ? { ...shortlist(authorized.moves), ...active.selection }
         : undefined;
       return reply({
         analysis: { revision: authorized.revision, turns, current },
@@ -711,13 +780,16 @@ export function makeApp(options: Options) {
       return reply({ ticket });
     }
     if (post && action === "play") {
+      const input = await body(req);
+      const target = await preflight(id, identity, input);
       const room = command(
         id,
         identity,
-        await body(req),
+        input,
         "http",
         verification,
         start,
+        target,
       );
       return reply({
         state: rooms.state(room, identity),

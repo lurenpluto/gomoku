@@ -217,7 +217,8 @@ async function api(path, data, signal, retry = true) {
   if (
     !res.ok ||
     !(result.state || result.ticket || result.analysis || result.stats ||
-      Array.isArray(result.models) || Array.isArray(result.agents) ||
+      Array.isArray(result.models) || Array.isArray(result.groups) ||
+      Array.isArray(result.agents) ||
       Array.isArray(result.rooms) ||
       (path.startsWith("/api/rooms/agents?skill=") &&
         typeof result.status === "string"))
@@ -343,7 +344,7 @@ function render(pop = false) {
   if (ai) {
     info.textContent = !state
       ? zone
-        ? "棋谱会交给系统配置的模型选点，可能消耗安装账号的 AI 额度。超时或出错时由本地棋手接管该手。"
+        ? "可在设置中选 AI 策略组或模型。棋谱会交给模型选点，可能消耗安装账号的 AI 额度。超时或出错时由本地棋手接管该手。"
         : "开发版由本地棋手选点，不调用系统模型。"
       : state.turn === "white"
       ? zone ? waitingMessage(state.aiWaitMs) : "本地棋手正在选点"
@@ -498,7 +499,7 @@ function accept(
     clearTimeout(submitTimer);
     pending = null;
   }
-  if (!state && zone && next.ai) models.restore();
+  if (!state && zone && next.ai) models.restore(next);
   state = next;
   if (next.agent && (agentChanged || fresh)) syncAgentStats(next.agent);
   syncTurns(next, () => api(apiBase() + "/analysis"));
@@ -701,10 +702,11 @@ async function submit(type, point) {
   const command = { type, point, revision: state.revision };
   if (state.ai && zone && type === "move") {
     command.aiWaitMs = Number($("aiWait").value);
-    if (models.blocked()) {
-      return message("请在设置中确认对战模型，或选择跟随系统");
+    const selection = models.selection();
+    if (!selection) {
+      return message("请在设置中确认策略组或模型，或选择跟随系统");
     }
-    if (models.selected()) command.aiModel = models.selected();
+    Object.assign(command, selection);
   }
   const serial = epoch;
   pending = {

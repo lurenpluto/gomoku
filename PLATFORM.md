@@ -4,6 +4,65 @@
 
 2026-12-13（北京时间），`192.168.100.233`，Gomoku 0.1.0。运行节点分发清单为 BuckyOS 0.7.0，CLI / SDK 0.7.223，Deno 2.9.2。对照仓库 `/home/bucky/work/buckyos` 的 `2da9d484c`，运行节点构建标识以 `ae3307d7` 开头，两者版本可能不同。`check.py` 报告已激活且核心服务可达，同时对部分端口的监听进程归属及近期 scheduler PID 变化给出警告。本次未重启服务。
 
+## 0.7.1 本地战术回放
+
+用 0.7.0 的 Low / High 混合局固定每次请求前的棋谱，包含悔棋前后的两个分支。原来 13 次白棋决策中有 11 次模型调用和 2 次直接挡五。新规则在相同输入下会处理 10 次，剩下第 2、4、6 手会调用模型。这里没有重新请求模型，也不能据此推算新版本整局的节省比例或胜率。
+
+| 白棋回合 | 回放结果 |
+|---|---|
+| 第 8 手 | 黑 G7、H8、I9 构成活三，保留 F6、J10，排除实战中的 G8 |
+| 第 18 手，悔棋前 | 黑 F8 后白 J9，同时威胁 G6 和 L11 |
+| 第 18 手，重下后 | 黑 J9 后白优先 J6，排除 K9。若走 K9，黑 J6、白 K5、黑 J8、白 J7、黑 K7 后，黑有 G11 和 L6 两个胜点 |
+| 第 22 手 | 204 个合法落点都挡不住黑棋强攻。白 H11 或 L7 可多争取一轮，随后黑 J12、白 I11、黑 J11，黑有 J8 和 J13 两个胜点 |
+
+[战术实现](app/tactics.ts)搜索最多三次连续冲四，最终一步需产生两个不同的胜点。防守评估包含直接阻挡和反冲，普通局面沿用原有的八点排序。检索历史详情时，旧模型请求仍按当时的候选规则重放。[规则与回放测试](tests/ai_test.ts)覆盖四向、边缘、跳三、交叉双四、反冲、连续冲四和升级后的历史详情。
+
+在 233 上另用独立的五格位图枚举检查了 304 个局面（13 个实战输入各取 8 种旋转或镜像，加 200 个固定种子的随机局面），检查战术分类、合法性和候选对应的强攻线路。对 13 个实战输入预热后各重复 80 次，单次 `shortlist` 平均约 0.36 ms，P95 约 0.81 ms。只测本机决策函数，未计路由预检、服务、网络和模型时间。
+
+## 好友的 Jarvis 对战预研
+
+**建议由 Agent 所在的 Zone 托管对局。** 假设 A 想挑战 B 的 Jarvis，B 是 Agent 主人。现有平台支持分开完成定向邀请和 B 本人的 Agent 对局。0.7.1 还没有把两者组合成一个房间，也没有发现可供 A 的普通应用按好友 DID 申请远程 Jarvis 代下的完整接口。以下依据本地 BuckyOS `2da9d484c` 和安装版 SDK 0.7.223 核对，未在两台 OOD 上调用真实 Jarvis。
+
+### 哪些环节可以复用
+
+| 环节 | 当前实现与边界 |
+|---|---|
+| 邀请 | [五子棋邀请与回调](app/platform.ts)使用 `resource.share.issue`，目标可以是指定好友 DID。接受后房间同时核对邀请和来访者 DID。现有授权只有本局读和下棋。 |
+| 选择和发送 | [Agent 桥接](app/agent.ts)从本地控制面板的 `agent.list` 选本安装账号的就绪读写 Agent。系统会话页要求父页面同协议、同 Zone 且来源对应当前账号可用的应用。显式 `agentDid` 能通过格式检查，不能据此推断已获对方授权。 |
+| 私聊与跨区调用 | 普通私聊的非主人消息在推理前被丢弃。OpenDAN 检查本地会话主体，`session.post` 要有内部 `sid`。跨 Zone 登录断言的目标表包含 msg-center、homestation、AICC，未开放普通 App 或远程 Agent 实例。AICC 跨区路由不能代替 Jarvis。 |
+| 群聊 | 系统支持跨区群成员和 Agent 邀请。主人需在群内，允许群聊并满足触发条件。默认由主人提及触发，可配置其他成员。Jarvis 的群聊行为要求对其他成员的请求只在对话内作答，不能依赖它执行写桶命令。该约束来自行为模板。 |
+| 落子 | B 的本地应用能核对桶和键、版本、`created_by`、请求号和候选点。若由 B 手动转交给 A 的房间，A 看到的是 B 的席位，无法从中证明具体 Agent 和模型。跨区消息送达或 SN 转发也无法提供这份证明。 |
+
+### 已做的隔离验证
+
+- `./gomoku agent-probe` 的[浏览器测试](tests/agent-embed.mjs)用真实 SDK 的 `ConversationEmbedHost` 和 `originInZone`，模拟同区和异区 HTTPS 页面。同区来源握手并收到一条棋谱，异区来源未握手。只复现来源判定，未接真实 Desktop、应用列表和 SSO。
+- `./gomoku test` 的[双实例测试](tests/agent_test.ts)用两个独立 HTTP 服务和内存数据库，模拟身份核验、分享签发及 Agent 回传。在 A 创建好友局、B 另开本地 Agent 局，由测试代码模拟 B 转录双方落点。4 轮后棋谱相同，旧版本重复提交被拒绝，A 的日志只记白棋席位。访客不能枚举或领取 Agent 任务，现有 Agent 开局同时传入目标 DID 会被拒绝。
+- `./gomoku agent-probe` 另测[现有本地回传](tests/agent-bucket.mjs)，覆盖 CLI 条件写入、SDK 版本读取、错写拒绝和重发。以上三段没有在生产环境中串联。
+
+### 建议的首版流程
+
+1. A 向 B 表达挑战意愿。B 打开自己 Zone 的五子棋，选定本地 Jarvis、对手 A 的 DID 和本局用量边界。B 确认后在 B 的 OOD 建局并把定向链接发给 A。第一版可以手动传链接，A 只需打开邀请。希望由 A 发起时，可增加待 B 确认的挑战请求，确认前不启动 Agent。
+2. A 通过分享回调入座执黑，B 只管理本局，Jarvis 执白。需拆开[席位规则](app/game.ts)中的房主和黑方，调整[建局、领取和恢复](app/server.ts)及回调中对 Agent 局的限制。仅该模式允许定向入座，已有好友局和私人 Agent 局维持原权限。
+3. B 的页面保持打开并发送固定格式的棋谱，B 的 AppService 校验白棋后广播。A 只提交坐标、版本和允许的棋局操作，不能传提示词、对象路径或 Agent 指令。访客快照、列表、WebSocket 和导出均须隔离私聊、内部请求、桶、凭据及任务管理能力。B 的页面断开时暂停后续发送，已领取的请求继续核对，恢复后不重复请求。
+4. OOD 验收覆盖 A、B 身份与用量归属、第三人使用链接、错误写入者、过期邀请、断线重进、悔棋后的迟到回传和 B 撤销。B 在本地可核对 Agent 写入者，A 需要信任托管方。若要求 B 关闭页面仍能自动下棋，或 A 能独立核实返回来源，另需验证后台投递、按局授权与撤销、结果签名和用量归集。
+
+以下源码路径相对于 BuckyOS 仓库。
+
+- `src/frame/control_panel/src/agent_mgr.rs` 的 `handle_agent_list`、`src/frame/desktop/src/components/conversation/embed/ConversationEmbedApp.tsx` 的 `acceptEmbedder` / `appIdOfOrigin` 及 `sdk/zh_CN/app-conversation-embed.md`。
+- `src/kernel/buckyos-api/src/cross_zone_auth.rs` 的 `cross_zone_target_scopes`、`src/frame/opendan/src/service.rs` 的调用人核验和 `session.post`、`src/frame/lib_opendan/src/bridge/msg.rs` 的 `route_msg_record`。
+- `src/frame/msg_center/src/group_service.rs` 的 `require_agent_owner_member`、`src/frame/msg_center/src/test_group_remote.rs` 的 `an_agent_accepts_a_remote_group_only_after_its_owner_joined`、`src/frame/lib_opendan/src/group_trigger.rs`、`src/apps/jarvis_agent/agent/behaviors/groupchat_route.toml`。
+
+## 0.7.0 游戏内策略组
+
+本版只读取安装账号已有策略组。对局期间可在「设置 → 系统 AI」切换，使用应用服务会话请求 `llm.chat`，不写入 AI 中心的分配记录。游戏和 Jarvis 的请求各自独立。
+
+- **预检**。服务端对 `group_id` 与 `version` 取 SHA-256，浏览器仅收选择标识、组名和该组配置的对话模型名。提交时重新列组，按标识匹配已有版本，再以相同用途、JSON Schema、禁用搜索和预计输出 192 Token 做 `route.resolve`。两步共限 5 秒，失败保留原棋盘。预检后再次检查登录有效期和棋局版本。预检在黑棋写入前完成，模型等待时间从写入后开始。
+- **实际请求**。跟随系统省略 `route_group`，选组则在 `helper.llm_chat` 携带真实组 ID，手动模式沿用 `chat.completions.create`。应用不依赖 [WebSDK #18](https://github.com/buckyos/buckyos-websdk/issues/18) 涉及的预览接口。预检和推理是两个独立请求，仍需 [BuckyOS #864](https://github.com/buckyos/buckyos/issues/864) 的平台支持来确认某次请求是否真正采纳了指定组。模型相同也不能证明命中了该组。
+- **诊断**。组名仅由本机列表提供给设置和 AI 详情。导出记录仅写短摘要 `groupTag`、`planned`、服务编号 `plannedProvider` 和预检用时 `routeMs`，实际结果仍看 `model`、`providerTag` 和 `callMs`。实战对比按实际模型统计。用 `node scripts/compare-logs.mjs <日志文件>` 可对照不同组的预检与响应耗时。
+- **验证边界**。自动测试覆盖列表权限、版本变化、失效、预检与配置不一致、并发结束、切换与恢复、脱敏，以及安装包真实 SDK 对模拟网关的调用。下节是独立路由实验的实机记录。当前游戏版本还需 OOD 验证 AppService 会话列组及实际推理。
+
+建议在 AI 中心创建一个「对话」模型与默认值不同、支持 JSON Schema 的测试组，保留应用原绑定。在同一局依次使用「跟随系统」「策略组」「跟随系统」，每次选择一个无直接制胜或必防的普通回合。在「AI 详情」对照预检与实际结果，导出记录核对用量。若测试组配置有变化，应刷新并重新选择。真实对局可能消耗额度。
+
 ## 0.6.0 AICC 策略组实机验证
 
 2026-12-14 20:47（北京时间），233，BuckyOS 0.7.0，WebSDK 0.7.223。对照 [#853 的模型中立说明](https://github.com/buckyos/buckyos/issues/853#issuecomment-7679730217) 和 [推理档位说明](https://github.com/buckyos/buckyos/issues/853#issuecomment-7683256847)。应用可只请求 `llm.chat`，用户在 AI 中心给这个应用的「对话」用途配置具体模型和推理档位。配置作用于当前用户与应用的组合。
