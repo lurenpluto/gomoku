@@ -51,7 +51,7 @@
 
 在「设置 → 系统 AI」选择对战模型、推理级别和等待上限。浏览器记住选择，下一次提交黑棋时生效，已发出的请求维持原选择。可在一盘内切换模型。设置仅影响本浏览器新提交的 AI 回合，不修改 BuckyOS 的路由策略。
 
-- **跟随系统**是默认选项，通过 `helperLlmChat` 使用 `llm.chat`。如需为整个应用设置默认模型，可在 BuckyOS「AI 中心 → 路由管理」给「对话」设置路由策略组，再在「路由分配」中绑定五子棋。
+- **跟随系统**是默认选项，通过 `helperLlmChat` 使用 `llm.chat`。可在 BuckyOS「AI 中心 → 路由管理 → 新建策略组」为「对话」选择支持 JSON Schema 的模型和推理档位，再在「路由分配」中将该组绑定给五子棋。对当前账号的五子棋生效，个人默认和 Jarvis 可保持原值。详见 [策略组实测和复验方法](PLATFORM.md#060-aicc-策略组实机验证)。
 - **手动指定**使用安装实例的 `listModels({view: "use"})` 读取目录，展示支持 JSON Schema 的语言模型，排除明确无权使用、不可调用或未定价的条目。推理级别来自同一服务的真实模型变体。优先选「模型默认」，缺少该选项时优先选「中」，再取列表首项。只有一个选项时不能切换级别。选好后通过 `chatCompletionsCreate` 指定精确模型，权限、额度和服务状态仍由 AICC 裁决。
 - 新增本地模型后，点对战模型右侧的刷新按钮。列表加载失败时仍可选择「跟随系统」。上次手选模型不可用时请重新选择，避免悄悄切换服务。已提交的回合如遇平台拒绝或超时，本地棋手接管该手，不额外请求其他模型。
 - 模型下拉框中的服务类型用于区分来源。相同名称和类型的服务用编号区分，编号来自实例名的短摘要。查看「AI 详情」可以对照指定模型与实际模型。手动设置与 AICC 返回的实际模型名分别记录为 `requested` 和 `model`。未回报的模型保留为空。
@@ -207,6 +207,7 @@ node scripts/compare-logs.mjs black.json white.json
 |---|---|
 | `./gomoku check` | 用系统 SDK 类型执行 Deno check 和 lint |
 | `node --test tests/deploy-ood.test.mjs` | 用模拟 CLI 和临时文件验证部署、身份、版本、权限和状态检查 |
+| `node --test tests/routing-ood.test.mjs` | 模拟应用路由、单次覆盖、并发变更和失败清理。已有实机对照回执时，运行 `node scripts/routing-ood.mjs --check` 离线核对 |
 | `node --test tests/publish-ood.test.mjs` | 验证货架冲突、上架回读、OOD 文档验签与访客下载内容核对 |
 | `./gomoku test` | 规则、结束、悔棋、旧局导入、并发入座、恢复、HTTP、WebSocket、模拟平台回调和权限拒绝，AI 和 Agent 选点、去重、迟到回包、超时和重启 |
 | `./gomoku skill`、`node --test tests/skill-ood.test.mjs` | 独立手册打包、隔离 xagent 对照、安装与回读脚本测试，按此顺序运行 |

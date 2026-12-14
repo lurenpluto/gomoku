@@ -44,7 +44,7 @@ export async function requestAdminSession(password, fetcher = fetch) {
   return result.session_token;
 }
 
-async function readPassword() {
+export async function readPassword() {
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     throw Error("请在 233 的交互终端运行，密码只在本机隐藏输入");
   }

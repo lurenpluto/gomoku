@@ -4,6 +4,39 @@
 
 2026-12-13（北京时间），`192.168.100.233`，Gomoku 0.1.0。运行节点分发清单为 BuckyOS 0.7.0，CLI / SDK 0.7.223，Deno 2.9.2。对照仓库 `/home/bucky/work/buckyos` 的 `2da9d484c`，运行节点构建标识以 `ae3307d7` 开头，两者版本可能不同。`check.py` 报告已激活且核心服务可达，同时对部分端口的监听进程归属及近期 scheduler PID 变化给出警告。本次未重启服务。
 
+## 0.6.0 AICC 策略组实机验证
+
+2026-12-14 20:47（北京时间），233，BuckyOS 0.7.0，WebSDK 0.7.223。对照 [#853 的模型中立说明](https://github.com/buckyos/buckyos/issues/853#issuecomment-7679730217) 和 [推理档位说明](https://github.com/buckyos/buckyos/issues/853#issuecomment-7683256847)。应用可只请求 `llm.chat`，用户在 AI 中心给这个应用的「对话」用途配置具体模型和推理档位。配置作用于当前用户与应用的组合。
+
+### 233 的路由结果
+
+用同一账号分别向控制面板、五子棋和 Jarvis 目标登录，经本机网关调用真实 AICC。两个应用会话均请求 `llm.chat`，要求 JSON Schema，禁用联网搜索。只调用路由和配置接口，没有下棋、发送消息、执行模型或消费推理 Token。使用目标为应用的用户会话，未使用游戏服务或 Agent 进程的令牌。
+
+| 阶段 | 五子棋的 `route.resolve` | Jarvis 的 `route.resolve` | 个人用途表 |
+|---|---|---|---|
+| 初始 | Astra 中 | Astra 中 | Astra 中 |
+| 仅创建 A 组 | Astra 中 | 未采样 | 未采样 |
+| 未绑定，单次传 A 组 | Luna 低 | 未采样 | 未采样 |
+| 绑定 A 组，连续两次 | Luna 低 | Astra 中 | Astra 中 |
+| 保留绑定，单次传 B 组 | Astra 中 | 未采样 | 未采样 |
+| 下一次不传组 | Luna 低 | 未采样 | 未采样 |
+| 删除两个测试组后 | Astra 中 | Astra 中 | Astra 中 |
+
+A 组为 `gpt-5.6-luna:reasoning-low`，B 组为初始模型 `gpt-6.3-astra:reasoning-medium`，服务实例摘要相同。绑定时应用视图与预览来源均为策略组，解析结果吻合。清理后两个应用的绑定、模型和个人默认值均恢复，三个会话注销成功。这里验证了跨型号、跨档位切换和单次覆盖，未单独测同型号切换档位、真实生成、延迟、故障转移或结算。
+
+### SDK 和路由诊断
+
+- **WebSDK 缺陷已复现**。[请求类型](https://github.com/buckyos/buckyos-websdk/blob/main/src/aicc_client.ts#L835) 允许 `view`，但 [运行时字段检查](https://github.com/buckyos/buckyos-websdk/blob/main/src/aicc_client.ts#L925) 遗漏它。调用 `previewRouting({view: "self"})` 在发出请求前抛出 ``unknown field `view` ``。同一授权会话直接调用 `routing.preview` 并指定应用视图成功。AI 中心的 `src/frame/desktop/src/api/aicc_mgr.ts` 直接调用 kRPC。建议补齐字段检查，给用户、组和应用视图加传参测试。
+- **默认视图容易误读**。绑定期间，五子棋会话下无参数的 `getRoutingUsecases()` 仍显示 Astra 中，等同于个人视图 `self`。指定 `view: "app:<AppId>"` 显示 Luna 低。传不带 `@owner` 的应用 ID。应用想知道当前请求会选哪个模型，使用对应调用身份的 `routeResolve`，带上实际的用途和能力要求。预览使用预览者的访问范围，不能替代真实调用方的权限检查。
+- **源码观察**。`src/frame/aicc/src/service/inference.rs` 按 Zone、分配给用户的组、个人、应用组、请求 `route_group` 叠加，后面的层可覆盖较早的未锁定设置。管理员锁定和不可用候选的处理见 `src/frame/aicc/src/routing/usecase.rs`。无效或不属于该用户的请求组可被忽略，公开的 `route_trace` 未带出 `route_group_ignored`。建议提供不泄露其他组信息的命中来源和忽略标记。本次未在实机传入无效组或改变管理员配置。
+- **对五子棋的影响**。人机对战的「跟随系统」使用上述路由。「手动指定」发精确模型请求，适合对照测试。Jarvis 有自己的应用身份，给五子棋分配策略组不会替它选模型。
+
+本轮已提交 [WebSDK #18 预览视图被客户端拒绝](https://github.com/buckyos/buckyos-websdk/issues/18) 和 [BuckyOS #864 请求组失效诊断](https://github.com/buckyos/buckyos/issues/864)。
+
+### 本机复验
+
+在 233 的五子棋目录执行 `node scripts/routing-ood.mjs`。密码只在终端输入，回车只读，输入 `gomoku` 才允许创建临时组并短暂绑定。发现已有五子棋绑定或管理员锁定时跳过。运行时暂停下棋和调整策略，绑定接口没有原子条件写入。脚本结束时按创建版本删除测试组并回读。异常中断时在「路由管理」核对本轮 `gomoku-check-` 前缀的组和「路由分配」中的绑定。脱敏回执为 `.local/routing-result.json`，执行 `node scripts/routing-ood.mjs --check` 可离线复核最近一份完整对照。
+
 ## 0.6.0 Gomoku Skill 试验
 
 [手册、安装、排查和复现实验](GOMOKU-SKILL.md)。2026-12-14 在 233 上核对，使用 0.6.0 游戏、0.1.0 独立手册、BuckyOS 0.7.0 和 SDK / CLI 0.7.223。普通对战继续可用，Skill 需要在开局时选择。
