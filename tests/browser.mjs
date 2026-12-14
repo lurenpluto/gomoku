@@ -17,6 +17,19 @@ const server = spawn(process.env.BUCKYOS_TOOL_ROOT + "/runtime/deno", [
 ], { stdio: ["ignore", "pipe", "inherit"] });
 const errors = [];
 let browser;
+async function markBoard(page) {
+  await page.evaluate(() =>
+    globalThis.testBoard = document.getElementById("cells")
+  );
+}
+async function sameBoard(page) {
+  assert.equal(
+    await page.evaluate(() =>
+      globalThis.testBoard === document.getElementById("cells")
+    ),
+    true,
+  );
+}
 async function switchMode(page, mode) {
   await page.click("#diagnostic");
   await page.click("[data-mode=" + mode + "]");
@@ -104,10 +117,19 @@ try {
         await current.getByRole("heading", { name: "轮到你了" }).click();
         assert.equal(current.url(), room);
         if (i === 1) {
+          await markBoard(current);
           await current.getByRole("link", { name: "我的对局" }).click();
         } else await current.goto(base);
         const resume = current.getByRole("link", { name: /继续对局/ });
         await resume.waitFor();
+        if (i === 1) {
+          await sameBoard(current);
+          assert.equal(
+            await current.locator("#cells .black, #cells .white").count(),
+            0,
+          );
+          assert.equal(await current.locator("#events button").count(), 0);
+        }
         assert.match(
           await resume.innerText(),
           i === 1 ? /执白 · 轮到你了/ : /执黑 · 轮到你了/,
@@ -120,9 +142,11 @@ try {
           });
           await current.reload();
         }
+        await markBoard(current);
         await resume.click();
         await current.locator("#status.live").waitFor({ state: "attached" });
         assert.equal(current.url(), room);
+        await sameBoard(current);
         assert.equal(
           await current.locator("#cells .black,#cells .white").count(),
           i,
@@ -217,7 +241,9 @@ try {
       assert.equal(data.mode, mode);
       assert.equal(data.revision, 12);
       assert.equal(data.events.length, data.records.length);
-      assert.ok(data.events.filter((r) => r.kind === "page").length >= 2);
+      const loads = data.events.filter((r) => r.kind === "page").length;
+      if (index === 1 && mode !== "ws") assert.equal(loads, 1);
+      else assert.ok(loads >= 2, JSON.stringify({ mode, index, loads }));
       assert.ok(!serialized.includes(new URL(link).pathname.split("/").at(-1)));
       assert.ok(!serialized.includes(new URL(link).hash.slice(8)));
       assert.ok(
@@ -285,6 +311,92 @@ try {
     for (const page of pages) await page.close();
   }
 
+  const black = await browser.newPage({
+    viewport: { width: 1280, height: 840 },
+  });
+  const white = await browser.newPage({
+    viewport: { width: 360, height: 800 },
+  });
+  for (const page of [black, white]) {
+    page.setDefaultTimeout(7000);
+    page.on("pageerror", (e) => errors.push(e.message));
+  }
+  await black.goto(base);
+  await markBoard(black);
+  await black.click("#diagnostic");
+  assert.equal(await black.inputValue("#undoLimit"), "2");
+  await black.selectOption("#undoLimit", "1");
+  await black.click("#telemetry .close");
+  await black.click("#action");
+  await black.locator("#invite:visible").waitFor();
+  await black.click("#back");
+  await black.click("#games button");
+  await black.keyboard.press("Escape");
+  await black.getByRole("link", { name: /查看邀请/ }).click();
+  await black.click("#endGame:enabled");
+  await black.click("#confirmCommand");
+  await black.getByText("对局已结束", { exact: true }).waitFor();
+  const previous = black.url();
+  await black.click("#action");
+  await black.getByRole("button", { name: "创建邀请" }).waitFor();
+  await sameBoard(black);
+  assert.equal(new URL(black.url()).pathname, "/");
+  assert.equal(await black.inputValue("#invite"), "");
+  assert.equal(await black.isVisible("#clocks"), false);
+  await black.getByRole("button", { name: "创建邀请" }).click();
+  await black.waitForURL((url) => url.pathname.startsWith("/room/"));
+  assert.notEqual(black.url(), previous);
+  await black.locator("#invite:visible").waitFor();
+  await white.goto(await black.inputValue("#invite"));
+  await white.click("#action");
+  await white.locator("#endGame:enabled").waitFor();
+  await white.click("#diagnostic");
+  assert.equal(await white.inputValue("#undoLimit"), "1");
+  assert.ok(await white.isDisabled("#undoLimit"));
+  await white.click("#telemetry .close");
+  await black.locator("#cells button:enabled").first().waitFor();
+  assert.ok(await black.isDisabled("#undo"));
+  await black.click("#back");
+  await black.locator("#games a").waitFor();
+  await black.locator("aside").screenshot({
+    path: "test-results/end-list.png",
+  });
+  await black.getByRole("link", { name: /继续对局/ }).click();
+  await switchMode(white, "http");
+  await black.locator("#cells button").nth(112).click();
+  await black.click("#undo:enabled");
+  await white.locator("#cells button").nth(111).click();
+  await black.locator("#cells .white").waitFor();
+  await black.click("#confirmCommand");
+  await black.getByText(/棋局状态已变化/).waitFor();
+  await black.click("#undo");
+  assert.match(await black.innerText("#confirmHint"), /对方的回应/);
+  await black.click("#confirmCommand");
+  await white.locator("#cells .black").waitFor({ state: "detached" });
+  await black.reload();
+  await black.locator("#cells button:enabled").first().waitFor();
+  assert.match(await black.innerText("#undo"), /0 次/);
+  assert.ok(await black.isDisabled("#undo"));
+  await black.locator("#cells button").nth(112).click();
+  await white.locator("#cells button").nth(111).click();
+  await white.locator("#undo:enabled").waitFor();
+  await white.locator("aside").screenshot({
+    path: "test-results/undo-mobile.png",
+  });
+  await white.click("#undo");
+  await white.click("#confirmCommand");
+  await black.locator("#cells .white").waitFor({ state: "detached" });
+  await white.click("#back");
+  await white.click("#games button");
+  await white.click("#confirmCommand");
+  await black.getByText("对局已结束", { exact: true }).waitFor();
+  await white.getByRole("button", { name: "创建邀请" }).waitFor();
+  await white.reload();
+  await white.getByRole("button", { name: "创建邀请" }).waitFor();
+  await black.close();
+  await white.close();
+  console.log("撤销邀请、列表结束、双方悔棋、过期确认、额度刷新 ✓");
+
   const fallback = await browser.newPage({
     viewport: { width: 1280, height: 720 },
   });
@@ -342,6 +454,10 @@ try {
   await fallback.locator("#cells button").nth(112).click();
   await fallback.locator("#cells .white").waitFor();
   assert.match(await fallback.innerText("#aiInfo"), /本地选点/);
+  await fallback.click("#undo");
+  await fallback.click("#confirmCommand");
+  await fallback.locator("#cells .white").waitFor({ state: "detached" });
+  assert.equal(await fallback.locator("#cells .black").count(), 0);
   await fallback.close();
   await second.close();
   console.log("回退、通道切换、跨通道认输 ✓");
@@ -595,7 +711,41 @@ try {
     await ai.evaluate(() => document.documentElement.scrollWidth > innerWidth),
     false,
   );
+  const oldUrl = ai.url();
+  await markBoard(ai);
+  await ai.click("#showAI");
+  await ai.locator("#analysis:visible").waitFor();
+  await ai.click("#action");
+  await ai.waitForURL((url) =>
+    url.href !== oldUrl && url.pathname.startsWith("/room/")
+  );
+  await ai.locator("#cells button:enabled").first().waitFor();
+  await sameBoard(ai);
+  assert.equal(await ai.innerText("#white b"), "系统 AI");
+  assert.equal(await ai.isVisible("#analysis"), false);
+  assert.equal(
+    await ai.locator("#cells .white,#cells .black,#cells .win").count(),
+    0,
+  );
+  assert.equal(await ai.isDisabled("#undo"), true);
+  assert.equal(await ai.locator("#events button").count(), 0);
+  await ai.click("#history");
+  await ai.locator("#noMoves:visible").waitFor();
+  await ai.click("#timeHistory .close");
+  await ai.click("#diagnostic");
+  const restarted = await exportLog(ai);
+  assert.notEqual(restarted.game, lateLog.game);
+  assert.equal(restarted.revision, 1);
+  assert.equal(restarted.mode, lateLog.mode);
+  assert.equal(restarted.agent, undefined);
+  assert.equal(restarted.events.some((e) => e.trace), false);
+  await ai.click("#telemetry .close");
+  await ai.click("#back");
+  await ai.getByRole("link", { name: /系统 AI.*继续对局/ }).click();
+  await ai.locator("#cells button:enabled").first().waitFor();
+  await sameBoard(ai);
   await ai.close();
+  console.log("好友列表、回局和 AI 再来一局复用原棋盘，旧记录和计时不串局 ✓");
   console.log(
     "模拟 AICC 桌面与手机对战、三通道、找回、指定模型与等级、对比、额度回退、Token 统计与脱敏导出 ✓",
   );

@@ -580,3 +580,84 @@ Deno.test("模拟 AICC 完整对弈，白棋通过同一规则提交并长轮询
     await close();
   }
 });
+
+Deno.test("悔棋或停局丢弃在途 AICC 回复，重下后仅接受新请求", async () => {
+  const gates = Array.from(
+    { length: 3 },
+    () => Promise.withResolvers<Result>(),
+  );
+  let calls = 0;
+  const { owner, close } = installed(() => gates[calls++].promise);
+  try {
+    const path = "/" + (await owner("", { opponent: "ai" })).state.id;
+    const move = { type: "move", point: 112, aiWaitMs: 0 };
+    await owner(path + "/play", { ...move, revision: 1 });
+    await owner(path + "/play", { type: "undo", revision: 2 });
+    await owner(path + "/play", { ...move, revision: 3 });
+    const choices = shortlist([112]).choices;
+    gates[0].resolve(answer(JSON.stringify({ point: choices[0] })));
+    await delay(10);
+    assert.deepEqual((await owner(path)).state.moves, [112]);
+    gates[1].resolve(answer(JSON.stringify({ point: choices[1] })));
+    const next = await owner(path + "?via=http&after=4");
+    assert.deepEqual(next.state.moves, [112, choices[1]]);
+    const report = await owner(path + "/analysis");
+    assert.equal(report.analysis.turns.length, 1);
+    assert.equal(report.analysis.turns[0].revision, 5);
+    await owner(path + "/play", { type: "undo", revision: 5 });
+    assert.deepEqual((await owner(path + "/analysis")).analysis.turns, []);
+    await owner(path + "/play", { ...move, revision: 6 });
+    await owner(path + "/play", { type: "end", revision: 7 });
+    gates[2].resolve(answer(JSON.stringify({ point: choices[2] })));
+    await delay(10);
+    const result = (await owner(path)).state;
+    assert.deepEqual(result.moves, [112]);
+    assert.equal(result.winner, "ended");
+    assert.equal(calls, 3);
+  } finally {
+    gates.forEach((gate) => gate.resolve(answer("{}")));
+    await close();
+  }
+});
+
+Deno.test("同一手重下后旧超时回复仅记录原调用成本，不影响新手和胜负", () => {
+  const { rooms } = development();
+  const room = whiteTurn();
+  const black = { id: room.host, owner: true };
+  const late = {
+    source: "aicc" as const,
+    model: "example",
+    callMs: 16000,
+    totalTokens: 42,
+  };
+  const timeout: Decision = {
+    source: "fallback",
+    reason: "timeout",
+    callMs: 15000,
+  };
+  try {
+    rooms.put(room);
+    play(room, computer, { type: "move", revision: 2, point: 113 });
+    rooms.put(room, Date.now(), timeout);
+    play(room, black, { type: "undo", revision: 3 });
+    rooms.put(room);
+    play(room, black, { type: "move", revision: 4, point: 112 });
+    rooms.put(room);
+    play(room, computer, { type: "move", revision: 5, point: 114 });
+    rooms.put(room, Date.now(), timeout);
+    rooms.late(room.id, 2, { point: 111, ai: late }, 3);
+    assert.equal(rooms.analysis(room)[0].late, undefined);
+    rooms.late(room.id, 2, { point: 115, ai: late }, 6);
+    const replay = rooms.get(room.id);
+    assert.equal(rooms.analysis(replay)[0].revision, 6);
+    assert.equal(rooms.analysis(replay)[0].late?.point, 115);
+    play(replay, black, { type: "end", revision: 6 });
+    rooms.put(replay);
+    const stats = rooms.stats(room.host, room.id);
+    assert.equal(stats.calls, 2);
+    assert.equal(stats.rows[0].tokens, 84);
+    assert.equal(stats.rows[0].draws, 0);
+  } finally {
+    rooms.close();
+  }
+});

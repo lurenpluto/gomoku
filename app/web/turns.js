@@ -66,6 +66,19 @@ $("history").onclick = () => {
   $("timeHistory").showModal();
 };
 
+export function resetTurns() {
+  clearInterval(ticking);
+  clearTimeout(poll);
+  state = selected = undefined;
+  fetchReport = request = undefined;
+  entries = [];
+  panel.hidden = $("analysisBody").hidden = true;
+  $("showAI").setAttribute("aria-expanded", false);
+  document.querySelector(".frame").classList.remove("expanded");
+  $("clocks").hidden = $("inspectActions").hidden = true;
+  $("moveTimes").replaceChildren();
+}
+
 export function syncTurns(next, load) {
   const fresh = state?.revision !== next.revision;
   state = next;
@@ -250,7 +263,10 @@ export function refreshAnalysis() {
   clearTimeout(poll);
   const revision = state.revision;
   const promise = fetchReport().then(({ analysis }) => {
-    if (analysis.revision !== state.revision || revision !== state.revision) {
+    if (
+      request?.promise !== promise || analysis.revision !== revision ||
+      revision !== state?.revision
+    ) {
       return;
     }
     entries = analysis.turns;
@@ -273,10 +289,10 @@ export function refreshAnalysis() {
       }, 4000);
     }
   }).catch(() => {
-    if (revision !== state.revision) return;
+    if (request?.promise !== promise || revision !== state?.revision) return;
     $("analysisStatus").textContent = "暂时无法读取详情，请收起后重试。";
   }).finally(() => {
-    if (request?.revision === revision) request = undefined;
+    if (request?.promise === promise) request = undefined;
   });
   request = { revision, promise };
   return promise;

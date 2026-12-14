@@ -1,5 +1,6 @@
 import * as runtime from "./sdk/node.mjs";
 export const {
+  bucket,
   buckyos,
   KEventClient,
   MsgQueueClient,

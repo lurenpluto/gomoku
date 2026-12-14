@@ -16,8 +16,10 @@ import {
 } from "./game.ts";
 import { Kernel } from "./kernel.ts";
 import type { Chat } from "./ai.ts";
+import { type AgentBridge, agentBridge } from "./agent.ts";
 
 export interface Platform {
+  agents?: AgentBridge;
   owner: string;
   instance: string;
   zone: string;
@@ -99,6 +101,7 @@ export async function connect() {
   });
   await buckyos.login();
   const platform: Platform = {
+    agents: agentBridge(app, owner),
     owner,
     instance,
     zone,
@@ -228,7 +231,9 @@ export function callback(
   ) throw denied;
   const room = rooms.get(id);
   if (
-    isComputer(room) || !sameSecret(room.secret, callback_secret) ||
+    (room.winner === "ended" && operation !== "resume") ||
+    room.agent || isComputer(room) ||
+    !sameSecret(room.secret, callback_secret) ||
     (room.share && room.share !== invite)
   ) throw denied;
   if (operation === "inspect") {

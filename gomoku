@@ -5,7 +5,7 @@ root="${BUCKYOS_ROOT:-/opt/buckyos}"
 export BUCKYOS_TOOL_ROOT="${BUCKYOS_TOOL_ROOT:-$root/libexec/buckyos-tool}"
 deno="$BUCKYOS_TOOL_ROOT/runtime/deno"
 cli="$root/bin/buckyos"
-if [ ! -f app/sdk/node.mjs ] || [ ! -f .local/types/node.d.ts ] || [ ! -f app/sdk/gomoku-build.json ] || [ dapp_meta/app.json -nt app/sdk/gomoku-build.json ] || [ "${1:-}" = pack ]; then node prepare.mjs; fi
+if [ ! -f app/sdk/node.mjs ] || [ ! -f app/sdk/app-frame.mjs ] || [ ! -f .local/types/node.d.ts ] || [ ! -f app/sdk/gomoku-build.json ] || [ dapp_meta/app.json -nt app/sdk/gomoku-build.json ] || [ prepare.mjs -nt app/sdk/gomoku-build.json ] || [ "${1:-}" = pack ]; then node prepare.mjs; fi
 case "${1:-dev}" in
   dev) umask 077; exec "$deno" run --allow-env --allow-net="127.0.0.1:3180,${GOMOKU_HOST:-127.0.0.1}:${GOMOKU_PORT:-8777}" --allow-read=app,.local --allow-write=.local dev.ts ;;
   check)
@@ -13,13 +13,13 @@ case "${1:-dev}" in
     "$deno" lint app/*.ts app/web/*.js scripts tests dev.ts prepare.mjs ;;
   test|live)
     suite=(tests/live_test.ts)
-    if [ "$1" = test ]; then suite=(tests/game_test.ts tests/ai_test.ts); fi
+    if [ "$1" = test ]; then suite=(tests/game_test.ts tests/ai_test.ts tests/agent_test.ts); fi
     exec "$deno" test --unstable-sloppy-imports --allow-env --allow-read=app,/tmp --allow-write=/tmp --allow-net=127.0.0.1 "${suite[@]}" ;;
   browser)
     exec node tests/browser.mjs ;;
   agent-probe)
     node tests/agent-embed.mjs
-    exec "$deno" run --no-config --no-remote --deny-net --allow-env --allow-read=app,"$BUCKYOS_TOOL_ROOT/cli" tests/agent-bucket.mjs "$BUCKYOS_TOOL_ROOT" ;;
+    exec node tests/agent-play.mjs ;;
   pack)
     "$cli" pikg doctor dapp_meta | node -e 'let d=JSON.parse(require("fs").readFileSync(0));console.log(d.data?.checks||d.error);if(!d.data?.healthy)process.exit(1)'
     "$cli" pikg build dapp_meta

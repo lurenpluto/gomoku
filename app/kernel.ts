@@ -2,6 +2,7 @@ import { buckyos, KEventClient, MsgQueueClient } from "./sdk.ts";
 
 export type Delivery = "kevent+kmsg" | "kmsg" | "fallback";
 export interface Notifications {
+  bucketReader?(id: string, signal: AbortSignal): Promise<Receiver>;
   start(): Promise<void>;
   publish(): Promise<Delivery>;
   close(): Promise<void>;
@@ -43,6 +44,13 @@ export class Kernel implements Notifications {
       sessionTokenProvider: token,
     });
     this.eventid = `/users/${owner}/apps/${app}/gomoku/${crypto.randomUUID()}`;
+  }
+
+  bucketReader(id: string, signal: AbortSignal) {
+    return this.events.createEventReader("/bucket/" + id, {
+      keepaliveMs: 1000,
+      signal,
+    });
   }
 
   private async connect(): Promise<Subscription> {

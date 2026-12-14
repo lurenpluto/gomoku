@@ -34,6 +34,10 @@
       <symbol id="spark" viewBox="0 0 24 24">
         <path d="M10 4Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 4ZM19 2v6m-3-3h6"/>
       </symbol>
+      <symbol id="chatIcon" viewBox="0 0 24 24">
+        <path d="M21 11c0 5-4 8-9 8H9l-6 3 1.5-6C3.5 15 3 13 3 11c0-5 4-8 9-8s9 3 9 8Z"/>
+        <path d="M8 11h.1m3.9 0h.1m3.9 0h.1"/>
+      </symbol>
       <symbol id="check" viewBox="0 0 24 24">
         <path d="m4 12 5 5L20 6" />
       </symbol>
@@ -91,6 +95,7 @@
             <div id="opponents" role="group" aria-label="选择对手" hidden>
               <button id="friend" aria-pressed="true"><svg><use href="#plus"/></svg>邀请好友</button>
               <button id="computer" aria-pressed="false"><svg><use href="#spark"/></svg>人机对战</button>
+              <button id="myAgent" aria-pressed="false" hidden><svg><use href="#chatIcon"/></svg>我的 Agent</button>
             </div>
             <div class="versus" id="seats" hidden>
               <div class="player"
@@ -112,17 +117,53 @@
                 spellcheck="false">
             </div>
             <input id="invite" readonly aria-label="邀请链接" hidden>
+            <div id="agentSetup" hidden>
+              <label for="agentSelect">白方棋手</label>
+              <select id="agentSelect"></select>
+              <button id="reloadAgents" aria-label="刷新 Agent 列表"><svg><use href="#restart"/></svg></button>
+              <label for="agentWait">每手等待</label>
+              <select id="agentWait">
+                <option value="60000">1 分钟</option>
+                <option value="120000" selected>2 分钟</option>
+                <option value="300000">5 分钟</option>
+                <option value="600000">10 分钟</option>
+              </select>
+              <p id="agentNote" role="status"></p>
+            </div>
+            <div id="agentInfo" hidden>
+              <p id="agentStatus" role="status"></p>
+              <div id="agentControls" hidden>
+                <button id="retryAgent">重新发送</button>
+                <button id="localAgent">本地代下一手</button>
+              </div>
+            </div>
             <p id="aiInfo" role="status" hidden></p>
             <div class="inspectActions" id="inspectActions" hidden>
               <button id="history" aria-haspopup="dialog"><svg><use href="#timeIcon"/></svg>用时记录</button>
               <button id="showAI" aria-controls="analysis" aria-expanded="false" hidden><svg><use href="#spark"/></svg>AI 详情</button>
+              <button id="showChat" aria-controls="chatPane" aria-expanded="true" hidden><svg><use href="#chatIcon"/></svg>对话</button>
             </div>
-            <button id="action" class="primary" hidden
-              disabled><svg><use href="#plus"/></svg><span></span></button>
-            <a id="back" href="/" hidden>我的对局</a>
+            <div class="gameActions">
+              <button id="undo" class="primary quiet" aria-haspopup="dialog" hidden></button>
+              <button id="action" class="primary" hidden
+                disabled><svg><use href="#plus"/></svg><span></span></button>
+            </div>
+            <div class="gameLinks">
+              <a id="back" href="/" hidden>我的对局</a>
+              <button id="endGame" aria-haspopup="dialog" hidden>结束对局</button>
+            </div>
             <p id="message" role="status" hidden></p>
           </div>
         </aside>
+        <section id="chatPane" hidden aria-label="Agent 对话">
+          <div class="inspectorHead">
+            <h2><svg><use href="#chatIcon"/></svg><span id="chatName"></span></h2>
+            <button id="reloadChat" title="重新连接会话" aria-label="重新连接会话"><svg><use href="#restart"/></svg></button>
+            <button id="hideChat" aria-label="收起对话"><svg><use href="#close"/></svg></button>
+          </div>
+          <div id="conversation"></div>
+          <p id="chatStatus" role="status"></p>
+        </section>
         <section id="analysis" hidden aria-label="AI 落子详情">
           <div class="inspectorHead">
             <h2><svg><use href="#spark"/></svg>AI 落子详情</h2>
@@ -155,9 +196,12 @@
         aria-label="关闭"><svg><use href="#close"/></svg></button>
       <h2>对弈规则</h2>
       <ol>
-        <li>房主执黑，好友或 AI 执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
+        <li>房主执黑，好友、系统 AI 或 Agent 执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
+        <li>Agent 对战每手发送完整棋谱，首手附规则和回传命令。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发或仅本手由本地代下。</li>
         <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过等待上限时由本地棋手接管该手。点「AI 详情」查看选点和用量。</li>
         <li>双方入座后开始计时，离开棋盘期间继续计时。只记录已完成的落子，没有超时判负。</li>
+        <li>房主开局前可在设置里选择每人悔棋 1–3 次。悔棋退回到你上一次落子前，对方随后的一手也会撤回。次数各自计算，终局后不能悔棋。</li>
+        <li>「我的对局」只离开棋盘。任一方确认「结束对局」后双方停局，不计胜负。认输则判对方获胜。</li>
         <li>横、竖或斜向连续五子及以上即获胜。自由规则，无禁手。棋盘落满无人获胜则为和棋。</li>
         <li>每局仅有一个白方席位。邀请链接和棋局自建房起保留 24 小时，认输结束本局。</li>
         <li>离开棋盘不会结束对局。打开“我的对局”可继续未结束的棋局。受邀账号若已退出登录，请重新打开原邀请链接。</li>
@@ -183,6 +227,15 @@
           <button data-mode="kernel">内核事件</button>
         </div>
         <p id="status">双向长连接</p>
+        <div id="undoSetting" hidden>
+          <label for="undoLimit">每人悔棋次数</label>
+          <select id="undoLimit" aria-describedby="undoHint">
+            <option value="1">1 次</option>
+            <option value="2" selected>2 次</option>
+            <option value="3">3 次</option>
+          </select>
+          <p id="undoHint">由房主在创建时确定，双方各自计次。</p>
+        </div>
         <div id="waitSetting" hidden>
           <div class="modelHeader">
             <h3><svg><use href="#spark"/></svg>系统 AI</h3>
@@ -252,8 +305,16 @@
         <summary>统计口径</summary>
         <p>按实际模型、推理级别和服务编号分组。近 24 小时包含这段时间内创建的对局。旧记录没有服务编号时单列。系统未确认模型的请求单列，不计入模型响应耗时。</p>
         <p>响应耗时统计收到模型回答的调用，含迟到回复。平均 Token 按上报次数计算，推理已计入输出。规则落子不计入模型调用。</p>
-        <p>胜负从白棋视角统计。仅计入由同一模型完成、记录完整、无接管和认输的终局，可包含规则落子。</p>
+        <p>胜负从白棋视角统计。仅计入由同一模型完成、记录完整、无接管、悔棋和认输的正常终局，可包含规则落子。</p>
       </details>
+    </dialog>
+    <dialog id="confirmAction" aria-labelledby="confirmHeading" aria-describedby="confirmHint">
+      <h2 id="confirmHeading"></h2>
+      <p id="confirmHint"></p>
+      <form method="dialog">
+        <button class="secondary" value="cancel" autofocus>取消</button>
+        <button id="confirmCommand" class="primary" value="confirm"></button>
+      </form>
     </dialog>
     <dialog id="giveUp">
       <h2>确认认输？</h2>

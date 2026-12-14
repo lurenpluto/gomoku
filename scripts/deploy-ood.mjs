@@ -127,6 +127,13 @@ export async function checkPackage(directory = root) {
   ) {
     throw Error("五子棋 PIKG 的应用、版本、内容摘要、权限或脚本子包不匹配");
   }
+  const storage = doc.service_config_tips;
+  const moves = storage?.buckets?.moves;
+  if (
+    (moves?.scope ?? "user") !== "user" || moves?.kind !== "data" ||
+    moves.data_policy !== "temp" || moves.default_ttl_days !== 1 ||
+    storage.storage_quota_mib !== manifest.service_config_tips.storage_quota_mib
+  ) throw Error("五子棋 PIKG 缺少 Agent 落子临时桶或存储配置不匹配");
   const signature = info.signature_validation === "not-present" ? "未签名" : info.signature_validation;
   console.log(`松间五子棋 ${version} · 包签名状态 ${signature} · ${digest}`);
   return { version, path, digest, objectId: app.app_doc_object_id, permissions: doc.permissions };

@@ -59,3 +59,27 @@ Deno.test("本机 kmsg 在 kevent 发布丢失时补读并确认", async () => {
     await kernel.close();
   }
 });
+
+Deno.test("内核事件按新版本通知悔棋和提前结束，双方落子数可以回退", async () => {
+  const server = serve();
+  try {
+    const { black, white, path, secret } = await players(server);
+    await white(path + "/join", { secret });
+    await black(path + "/play", { type: "move", point: 112, revision: 1 });
+    await white(path + "/play", { type: "move", point: 111, revision: 2 });
+    for (const [revision, type] of [[3, "undo"], [4, "end"]] as const) {
+      const pending = white(path + "?via=kernel&after=" + revision);
+      await delay(60);
+      await black(path + "/play", { type, revision });
+      const update = await pending;
+      assert.equal(update.source, "kevent+kmsg");
+      assert.equal(update.trace.action, type);
+      assert.equal(update.state.revision, revision + 1);
+      assert.deepEqual(update.state.moves, []);
+      assert.equal(update.state.undo.black, 1);
+      assert.equal(update.state.winner, type === "end" ? "ended" : null);
+    }
+  } finally {
+    await server.close();
+  }
+});

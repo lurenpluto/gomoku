@@ -184,6 +184,13 @@ try {
   await import(pathToFileURL(join(root, "main.ts")).href);
   const page = await http(base + "/");
   assert.ok((await page.text()).includes("松间五子棋"));
+  assert.match(
+    page.headers.get("content-security-policy"),
+    /frame-src zone\.invalid;/,
+  );
+  assert.equal((await http(base + "/agent.js")).status, 200);
+  assert.equal((await http(base + "/frame/app-frame.mjs")).status, 200);
+  assert.equal((await http(base + "/frame/node.mjs")).status, 404);
   const config = await (await http(base + "/api/config")).json();
   assert.match(config.version, /^\d+\.\d+\.\d+$/);
   assert.equal((await http(base + "/turns.js")).status, 200);
@@ -224,6 +231,7 @@ try {
     canCreate: false,
     rooms: [{
       id: initial.id,
+      revision: 1,
       me: "white",
       turn: "black",
       count: 0,
@@ -242,6 +250,12 @@ try {
     revision: 2,
   });
   assert.deepEqual((await request(path, owner)).moves, [112, 113]);
+  const undone = await request(path + "/play", owner, { type: "undo", revision: 3 });
+  assert.deepEqual(undone.moves, []);
+  assert.deepEqual(undone.undo, { limit: 2, black: 1, white: 2, count: 0 });
+  const ended = await request(path + "/play", guest, { type: "end", revision: 4 });
+  assert.equal(ended.winner, "ended");
+  assert.deepEqual((await request("", owner)).rooms, []);
   await request("", guest, { opponent: "ai" }, 403);
   const aiRoom = await request("", owner, { opponent: "ai" }, 201);
   assert.ok(aiRoom.ai && !aiRoom.invitation);

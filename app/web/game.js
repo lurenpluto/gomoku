@@ -1,12 +1,15 @@
 import {
   aiLabel,
+  closeLog,
   downloadLog,
   openLog,
   preference,
   record,
+  syncAgentStats,
 } from "./diagnostics.js";
-import { coord, refreshAnalysis, syncTurns } from "./turns.js";
+import { coord, refreshAnalysis, resetTurns, syncTurns } from "./turns.js";
 import { setupModels } from "./models.js";
+import { setupAgent } from "./agent.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (parent, tag, cls = "") => {
@@ -58,7 +61,7 @@ const descriptions = {
   http: "HTTP 长轮询",
   kernel: "kevent 唤醒 · kmsg 确认",
 };
-const pathId = location.pathname.match(/^\/room\/([a-f0-9-]{36})$/)?.[1];
+let pathId = location.pathname.match(/^\/room\/([a-f0-9-]{36})$/)?.[1];
 const secret = new URLSearchParams(location.hash.slice(1)).get("invite");
 const channels = [...$("channels").children];
 let mode = preference("transport") || "ws";
@@ -73,7 +76,7 @@ let zone,
   pending,
   refreshing;
 let epoch = 0, connected = false, joining = false, abort, submitTimer;
-let versusAI = false, lastAI;
+let versusAI = false, versusAgent = false, lastAI;
 const opponent = () => zone ? "系统 AI" : "本地棋手";
 let sound = preference("sound") !== "off", audio;
 const heading = (title, subtitle) => {
@@ -150,9 +153,19 @@ for (const b of document.querySelectorAll(".close")) {
   b.onclick = () => b.closest("dialog").close();
 }
 $("export").onclick = async () => {
+  const id = state?.id;
   await refreshAnalysis();
+  if (id !== state?.id) return;
   downloadLog(zone ? "BuckyOS" : "local", state?.revision, mode, appVersion);
 };
+function restoreLimit() {
+  const limit = preference("undoLimit");
+  $("undoLimit").value = ["1", "2", "3"].includes(limit) ? limit : "2";
+  $("undoLimit").disabled = false;
+  $("undoHint").textContent = "由房主在创建时确定，双方各自计次。";
+}
+restoreLimit();
+$("undoLimit").onchange = () => preference("undoLimit", $("undoLimit").value);
 const savedWait = preference("aiWait");
 const waitOptions = Array.from($("aiWait").options);
 if (waitOptions.some((option) => option.value === savedWait)) {
@@ -160,6 +173,7 @@ if (waitOptions.some((option) => option.value === savedWait)) {
 }
 $("aiWait").onchange = () => preference("aiWait", $("aiWait").value);
 const models = setupModels(api, () => state);
+const agent = setupAgent(api, accept, render, log);
 
 function waitingMessage(ms = 15000) {
   const option = waitOptions.find((item) => Number(item.value) === ms);
@@ -203,7 +217,7 @@ async function api(path, data, signal, retry = true) {
   if (
     !res.ok ||
     !(result.state || result.ticket || result.analysis || result.stats ||
-      Array.isArray(result.models) ||
+      Array.isArray(result.models) || Array.isArray(result.agents) ||
       Array.isArray(result.rooms))
   ) {
     const err = new Error(result.error || `服务响应异常 (${res.status})`);
@@ -222,21 +236,36 @@ function button(name, label, symbol, disabled = false) {
   $("action").classList.toggle("quiet", name === "resign" || name === "new");
 }
 function showGames({ rooms, canCreate }) {
+  const games = $("games");
+  games.replaceChildren();
+  games.hidden = true;
+  $("undoSetting").hidden = !canCreate;
   $("waitSetting").hidden = !zone || !canCreate;
   if (!rooms.length && canCreate) return render();
-  $("seats").hidden = true;
-  $("action").hidden = true;
+  for (
+    const id of [
+      "seats",
+      "action",
+      "back",
+      "opponents",
+      "target",
+      "aiInfo",
+      "agentSetup",
+    ]
+  ) {
+    $(id).hidden = true;
+  }
   if (!rooms.length) {
     heading("暂无进行中的对局", "其他对局请打开对应的邀请链接");
     return;
   }
   heading("我的对局", "离开棋盘不会结束对局");
-  const games = $("games");
-  games.replaceChildren();
   games.hidden = false;
   for (const room of rooms) {
-    const link = el(games, "a");
+    const row = el(games, "div", "gameRow");
+    const link = el(row, "a");
     link.href = "/room/" + room.id;
+    link.onclick = (event) => follow(event, room.id);
     el(link, "i", "stone " + room.me);
     const label = el(link, "span");
     const side = room.me === "black" ? "执黑" : "执白";
@@ -246,8 +275,11 @@ function showGames({ rooms, canCreate }) {
       ? "轮到你了"
       : room.ai
       ? "AI 思考中"
+      : room.agent
+      ? "等待 Agent"
       : "等待好友落子";
-    el(label, "b").textContent = (room.ai ? opponent() : side) + " · " + turn;
+    el(label, "b").textContent = (room.agent || (room.ai ? opponent() : side)) +
+      " · " + turn;
     const time = new Date(room.expires).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit",
@@ -257,25 +289,48 @@ function showGames({ rooms, canCreate }) {
       room.id.slice(0, 6)
     }`;
     el(link, "strong").textContent = room.waiting ? "查看邀请" : "继续对局";
+    const end = el(row, "button");
+    end.textContent = room.waiting ? "撤销" : "结束";
+    end.setAttribute("aria-haspopup", "dialog");
+    end.setAttribute(
+      "aria-label",
+      (room.waiting ? "撤销邀请 " : "结束对局 ") + room.id.slice(0, 6),
+    );
+    end.onclick = () => confirmAction("end", room);
   }
   if (canCreate) button("new", "新建对局", "plus");
 }
-function selectOpponent(ai) {
+function selectOpponent(ai, personal = false) {
   versusAI = ai;
-  $("friend").setAttribute("aria-pressed", !ai);
+  versusAgent = personal;
+  $("friend").setAttribute("aria-pressed", !ai && !personal);
   $("computer").setAttribute("aria-pressed", ai);
+  $("myAgent").setAttribute("aria-pressed", personal);
   message("");
+  if (personal) return agent.load();
   render();
 }
+$("myAgent").onclick = () => selectOpponent(false, true);
 $("friend").onclick = () => selectOpponent(false);
 $("computer").onclick = () => selectOpponent(true);
 function render(pop = false) {
   const ai = state ? state.ai : versusAI;
-  $("waitSetting").hidden = !zone || state && !ai;
+  const personal = state ? !!state.agent : versusAgent;
+  const chessPlayer = state?.agent?.opponent ?? (personal && agent.selected());
+  $("waitSetting").hidden = !zone || personal || state && !ai;
+  $("undoSetting").hidden = joining;
+  $("undoLimit").disabled = !!state;
+  if (state) {
+    $("undoLimit").value = String(state.undo.limit);
+    $("undoHint").textContent =
+      `本局已固定 · 黑棋剩 ${state.undo.black} 次 · 白棋剩 ${state.undo.white} 次`;
+  }
+  $("myAgent").hidden = !zone;
+  $("agentSetup").hidden = !personal || !!state;
   $("games").hidden = true;
   $("seats").hidden = false;
   $("opponents").hidden = !!state || !!pathId;
-  $("target").hidden = ai || !!state || !zone || !!pathId;
+  $("target").hidden = ai || personal || !!state || !zone || !!pathId;
   $("invite").hidden = !state?.invitation;
   const info = $("aiInfo");
   info.hidden = !ai;
@@ -297,13 +352,15 @@ function render(pop = false) {
       : "本地计算 · 不消耗 AI 额度";
   }
   $("back").hidden = state
-    ? !!state.winner
+    ? !!state.winner && !ai && !personal
     : !($("games").childElementCount || pathId);
   const mine = state?.me ?? (joining ? "white" : "black");
   for (const color of ["black", "white"]) {
     const self = color === mine;
     $(color).querySelector("b").textContent = self
       ? "我"
+      : personal
+      ? chessPlayer?.name || "Agent"
       : ai
       ? opponent()
       : (state && !state.waiting || joining)
@@ -315,6 +372,9 @@ function render(pop = false) {
     if (joining) {
       heading("好友来邀", "接受邀请后，你将执白棋");
       button("join", "接受邀请", "check");
+    } else if (personal) {
+      heading("Agent 对战", "你执黑先手，每位棋手同时下一局");
+      button("create", "开始 Agent 对战", "chatIcon", !chessPlayer);
     } else if (ai) {
       heading(
         "人机对战",
@@ -327,7 +387,14 @@ function render(pop = false) {
     }
     return;
   }
+  agent.sync(state, connected, zone);
   const { moves, winner, line, resigned, waiting, turn, me, revision } = state;
+  $("endGame").hidden = !!winner;
+  $("endGame").disabled = !!pending || !connected;
+  $("endGame").textContent = waiting ? "撤销邀请" : "结束对局";
+  $("undo").hidden = waiting || !!winner;
+  $("undo").textContent = "悔棋 · " + state.undo[me] + " 次";
+  $("undo").disabled = !state.undo.count || !!pending || !connected;
   const previous = moves.at(-1);
   const detail = moves.length
     ? `第 ${moves.length} 手 · ${moves.length % 2 ? "黑" : "白"}棋 ${
@@ -343,28 +410,45 @@ function render(pop = false) {
     button("copy", "复制邀请链接", "link");
   } else if (winner) {
     heading(
-      winner === "draw"
+      winner === "ended"
+        ? "对局已结束"
+        : winner === "draw"
         ? "和棋"
         : winner === me
         ? "你赢了"
+        : personal
+        ? "Agent 获胜"
         : ai
         ? "AI 获胜"
         : "好友获胜",
-      resigned ? "认输结束 · 共 " + moves.length + " 手" : detail,
+      winner === "ended"
+        ? "提前结束 · 不计胜负 · 共 " + moves.length + " 手"
+        : resigned
+        ? "认输结束 · 共 " + moves.length + " 手"
+        : detail,
     );
     button(
-      "home",
+      ai || personal ? "rematch" : "home",
       me === "black" || !zone ? "再来一局" : "返回首页",
       "restart",
     );
   } else {
     heading(
-      me === turn ? "轮到你了" : ai ? "AI 思考中" : "等待好友落子",
+      me === turn
+        ? "轮到你了"
+        : ai
+        ? "AI 思考中"
+        : personal
+        ? state.agent.pending?.error ? "等待处理" : "等待 Agent"
+        : "等待好友落子",
       detail,
     );
     button("resign", "认输", "flag", !!pending || !connected);
   }
-  const canMove = me === turn && !pending && connected;
+  drawBoard(moves, line, turn, me === turn && !pending && connected, pop);
+}
+function drawBoard(moves = [], line = [], turn, canMove = false, pop = false) {
+  const previous = moves.at(-1);
   $("cells").dataset.turn = turn || "";
   const board = Array(225).fill("");
   moves.forEach((p, i) => board[p] = i % 2 ? "white" : "black");
@@ -386,10 +470,17 @@ function render(pop = false) {
 function accept(
   { state: next, source, error, trace, poll, notifyMs, sinceCommitMs, initial },
 ) {
-  if (state && next.revision < state.revision) return;
+  if (state && (next.id !== state.id || next.revision < state.revision)) return;
+  if (state?.agent && next.agent?.sequence < state.agent.sequence) return;
+  const agentChanged = state?.agent &&
+    next.agent?.sequence !== state.agent.sequence;
   const previous = state?.revision ?? openLog(next);
+  const undone = state && next.moves.length < state.moves.length;
+  if (undone) lastAI = undefined;
   if (trace?.ai) lastAI = trace.ai;
-  if (!state && next.ai && previous === next.revision) trace = undefined;
+  if (!state && (next.ai || next.agent) && previous === next.revision) {
+    trace = undefined;
+  }
   const moved = state && state.moves.length < next.moves.length;
   const fresh = !state || state.revision !== next.revision;
   const gap = previous === undefined
@@ -407,8 +498,16 @@ function accept(
   }
   if (!state && zone && next.ai) models.restore();
   state = next;
+  if (next.agent && (agentChanged || fresh)) syncAgentStats(next.agent);
   syncTurns(next, () => api(apiBase() + "/analysis"));
   if (moved) ring();
+  if (agentChanged && next.agent.pending?.error) {
+    log("Agent · 暂停 · " + next.agent.pending.error, {
+      kind: "agent",
+      event: next.agent.pending.error,
+    });
+  }
+  if (agentChanged && !fresh && !error && !settled) render();
   if (fresh || error || settled) {
     const text = ({
       http: "HTTP 长轮询",
@@ -416,12 +515,25 @@ function accept(
       snapshot: "快照回查",
       submit: "HTTP 提交",
       join: "受邀入座",
-      create: next.ai ? "开始人机对战" : "创建邀请",
+      create: next.agent
+        ? "开始 Agent 对战"
+        : next.ai
+        ? "开始人机对战"
+        : "创建邀请",
+      resume: "继续 Agent 对局",
       "kevent+kmsg": "kevent + kmsg · 已确认",
       kmsg: "kmsg 补读 · 已确认",
       fallback: "通知超时 · HTTP 回查",
     })[source] || source;
-    const decision = trace?.ai ? " · " + aiLabel(trace.ai) : "";
+    const decision = trace?.action === "undo"
+      ? (trace.side === next.me ? " · 我悔棋" : " · 对方悔棋")
+      : trace?.action === "end"
+      ? " · 提前结束"
+      : trace?.ai
+      ? " · " + aiLabel(trace.ai)
+      : trace?.agent
+      ? (trace.agent.source === "agent" ? " · Agent 选点" : " · 本地代下")
+      : "";
     log(
       `v${next.revision} · ${text}${timing}${decision}${
         error ? " · 提交被拒绝" : ""
@@ -446,6 +558,11 @@ function accept(
     );
     message(error || "");
     render(moved);
+    if (undone && !next.winner) {
+      const who = next.turn === next.me ? "你" : "对方";
+      $("subtitle").textContent = who + "已悔棋 · 棋盘剩 " + next.moves.length +
+        " 手";
+    }
   }
   if (next.winner) disconnect();
 }
@@ -532,7 +649,8 @@ async function connect(retries = 0) {
       while (serial === epoch) {
         const first = !connected;
         const path = apiBase() + "?via=" + mode +
-          (first ? "" : "&after=" + state.revision);
+          (first ? "" : "&after=" + state.revision +
+            (state.agent ? "&seq=" + state.agent.sequence : ""));
         const data = await api(path, undefined, signal);
         if (serial !== epoch) return;
         if (first) {
@@ -617,6 +735,64 @@ async function submit(type, point) {
   }
 }
 
+function enterRoom(result) {
+  pathId = result.state.id;
+  history.replaceState(null, "", "/room/" + pathId);
+  joining = false;
+  accept(result);
+  if (!state.winner) void connect();
+}
+
+function leaveRoom(next) {
+  disconnect();
+  if (state) closeLog();
+  resetTurns();
+  agent.reset(next);
+  state = lastAI = pathId = undefined;
+  joining = false;
+  $("undo").hidden = $("endGame").hidden = true;
+  $("invite").value = $("did").value = "";
+  $("audience").value = "directed";
+  $("did").hidden = false;
+  restoreLimit();
+  showMode();
+  message("");
+}
+
+async function navigate({ id, rematch, invite } = {}) {
+  const frame = document.querySelector(".frame");
+  if (frame.inert) return;
+  frame.inert = true;
+  try {
+    const result = await api(id ? "/api/rooms/" + id : "/api/rooms", rematch);
+    leaveRoom(result.source === "create" ? result.state : undefined);
+    if (result.state) {
+      enterRoom(result);
+    } else {
+      history.replaceState(null, "", "/");
+      drawBoard();
+      selectOpponent(false);
+      showGames(result);
+      if (invite && result.canCreate && result.rooms.length) render();
+    }
+  } catch (error) {
+    message(error.message);
+    logFailure("切换对局失败", error);
+  } finally {
+    frame.inert = false;
+  }
+}
+
+function follow(event, id) {
+  if (
+    event.button || event.metaKey || event.ctrlKey || event.shiftKey ||
+    event.altKey
+  ) return;
+  event.preventDefault();
+  return navigate({ id });
+}
+$("back").onclick = (event) => follow(event);
+
 function failure(error) {
   disconnect();
   message(error.message);
@@ -625,6 +801,7 @@ function failure(error) {
   $("target").hidden = true;
   $("opponents").hidden = true;
   $("aiInfo").hidden = true;
+  $("agentSetup").hidden = true;
   $("back").hidden = !pathId;
   heading(
     "暂时无法进入",
@@ -633,6 +810,58 @@ function failure(error) {
   if (error.status === 401 && zone) button("login", "登录 BuckyOS", "arrow");
   else button("reload", "重新加载", "restart");
 }
+function confirmAction(type, room) {
+  const dialog = $("confirmAction");
+  const undo = type === "undo";
+  const verb = undo ? "悔棋" : room.waiting ? "撤销邀请" : "结束对局";
+  const impact = undo
+    ? (room.undo.count === 2
+      ? "撤回你的上一手和对方的回应"
+      : "撤回你的上一手") +
+      "，回到你落子前。使用后还剩 " + (room.undo[room.me] - 1) + " 次。"
+    : room.waiting
+    ? "撤销后邀请链接立即失效，棋局将从列表移除。"
+    : "双方将立即停局，本局从列表移除，不计胜负。";
+  const cost = (room.ai || room.agent) && zone
+    ? "已发出的 AI 请求仍可能计费。"
+    : "";
+  $("confirmHeading").textContent = "确认" + verb + "？";
+  $("confirmHint").textContent = "棋局 " + room.id.slice(0, 6) + " · " +
+    impact + cost;
+  $("confirmCommand").textContent = "确认" +
+    (undo ? "悔棋" : room.waiting ? "撤销" : "结束");
+  dialog.returnValue = "";
+  dialog.onclose = async () => {
+    if (dialog.returnValue !== "confirm") return;
+    if (state) {
+      if (room.revision !== state.revision || !connected) {
+        return message("棋局状态已变化，请重新确认");
+      }
+      return submit(type);
+    }
+    $("games").inert = true;
+    $("action").disabled = true;
+    message("");
+    try {
+      await api("/api/rooms/" + room.id + "/play", {
+        type,
+        revision: room.revision,
+      });
+    } catch (error) {
+      message(error.message);
+    } finally {
+      try {
+        showGames(await api("/api/rooms"));
+      } catch (error) {
+        failure(error);
+      }
+      $("games").inert = false;
+    }
+  };
+  dialog.showModal();
+}
+$("endGame").onclick = () => confirmAction("end", state);
+$("undo").onclick = () => confirmAction("undo", state);
 $("giveUp").onclose = () => {
   if ($("giveUp").returnValue === "resign") void submit("resign");
 };
@@ -646,7 +875,17 @@ $("action").onclick = async () => {
     return;
   }
   if (action === "reload") return location.reload();
-  if (action === "home") return location.assign("/");
+  if (action === "home") return navigate({ invite: true });
+  if (action === "rematch") {
+    const rematch = state.agent
+      ? {
+        opponent: "agent",
+        agentId: state.agent.opponent.id,
+        waitMs: state.agent.waitMs,
+      }
+      : { opponent: "ai" };
+    return navigate({ rematch: { ...rematch, undoLimit: state.undo.limit } });
+  }
   if (action === "new") return render();
   if (action === "resign") {
     $("giveUp").returnValue = "";
@@ -654,6 +893,7 @@ $("action").onclick = async () => {
     return;
   }
   if (action === "copy") {
+    const id = state.id;
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText($("invite").value);
@@ -661,42 +901,80 @@ $("action").onclick = async () => {
         $("invite").select();
         if (!document.execCommand("copy")) throw new Error();
       }
+      if (id !== state?.id || action !== "copy") return;
       button("copy", "链接已复制", "check");
       setTimeout(() => {
-        if (action === "copy") button("copy", "复制邀请链接", "link");
+        if (state?.id === id && action === "copy") {
+          button("copy", "复制邀请链接", "link");
+        }
       }, 2000);
     } catch {
       $("invite").select();
-      message("请手动复制选中的邀请链接");
+      if (id === state?.id && action === "copy") {
+        message("请手动复制选中的邀请链接");
+      }
     }
     return;
   }
   if (action !== "create" && action !== "join") return;
-  const directed = !versusAI && zone && $("audience").value === "directed";
+  const directed = !versusAI && !versusAgent && zone &&
+    $("audience").value === "directed";
   const did = directed ? $("did").value.trim() : "";
   if (directed && !did) {
     $("did").focus();
     return message("请填写好友 DID，或选择持链接登录");
   }
-  $("action").disabled = true;
-  $("friend").disabled = $("computer").disabled = true;
+  $("action").disabled = $("back").inert = true;
+  $("friend").disabled = $("computer").disabled = $("myAgent").disabled = true;
+  if (versusAgent) {
+    $("agentSelect").disabled =
+      $("reloadAgents").disabled =
+      $("agentWait")
+        .disabled =
+        true;
+  }
   try {
     const result = joining
       ? await api("/api/rooms/" + pathId + "/join", { secret })
-      : await api("/api/rooms", versusAI ? { opponent: "ai" } : { did });
-    history.replaceState(null, "", "/room/" + result.state.id);
-    joining = false;
-    accept(result);
-    void connect();
+      : await api(
+        "/api/rooms",
+        {
+          ...(versusAgent
+            ? agent.options()
+            : versusAI
+            ? { opponent: "ai" }
+            : { did }),
+          undoLimit: Number($("undoLimit").value),
+        },
+      );
+    enterRoom(result);
   } catch (e) {
     if (e.status === 401 || joining) failure(e);
     else {
       message(e.message);
       $("action").disabled = false;
-      logFailure(versusAI ? "创建人机对战失败" : "创建邀请失败", e);
+      logFailure(
+        versusAgent
+          ? "创建 Agent 对战失败"
+          : versusAI
+          ? "创建人机对战失败"
+          : "创建邀请失败",
+        e,
+      );
     }
   } finally {
-    $("friend").disabled = $("computer").disabled = false;
+    $("back").inert = false;
+    $("friend").disabled =
+      $("computer").disabled =
+      $("myAgent").disabled =
+        false;
+    if (versusAgent) {
+      $("agentSelect").disabled =
+        $("reloadAgents").disabled =
+        $("agentWait")
+          .disabled =
+          false;
+    }
   }
 };
 
@@ -705,8 +983,8 @@ addEventListener("online", () => {
 });
 addEventListener("pageshow", (e) => {
   if (!e.persisted) return;
-  if (!state) return location.reload();
-  if (!state.winner) void connect();
+  if (!state && !pathId) return navigate();
+  if (state && !state.winner) void connect();
 });
 addEventListener("pagehide", disconnect);
 showMode();

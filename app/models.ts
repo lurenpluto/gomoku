@@ -82,7 +82,8 @@ export function compareModels(matches: Iterable<Match>) {
   let games = 0, tactics = 0, calls = 0;
   for (const { room, turns } of matches) {
     const played = new Set<string>();
-    let clean = !room.resigned &&
+    let clean = !room.resigned && room.winner !== "ended" &&
+      !room.rules.undos.length &&
       turns.length === Math.floor(room.moves.length / 2);
     for (const { ai, late } of turns) {
       if (ai.source === "tactic") {

@@ -1,5 +1,6 @@
 import {
   type Actor,
+  agentSeat,
   type Command,
   computer,
   create,
@@ -15,6 +16,13 @@ import {
 import { actor, callback, invite, type Platform } from "./platform.ts";
 import { decide, type Decision, shortlist } from "./ai.ts";
 import { catalog, modelInfo } from "./models.ts";
+import {
+  type AgentResult,
+  beginTurn,
+  instruction,
+  listAgents,
+} from "./agent.ts";
+import { watchMoves } from "./agent-watch.ts";
 import type { Notifications } from "./kernel.ts";
 import build from "./sdk/gomoku-build.json" with { type: "json" };
 
@@ -39,11 +47,11 @@ type ResumeWindow = {
 };
 type Check = { id: string; start: number; window?: ResumeWindow };
 type Verification = { authMs: number; resumeWindow?: ResumeWindow };
-type MoveTrace = (Verification | { ai: Decision }) & {
+type MoveTrace = (Verification | { ai: Decision } | { agent: AgentResult }) & {
   traceId: string;
   revision: number;
   side: "black" | "white";
-  transport: "http" | "ws" | "ai";
+  transport: "http" | "ws" | "ai" | "agent";
   action: Command["type"];
   receivedAt: string;
   commitMs: number;
@@ -54,6 +62,7 @@ type Player = { identity: Actor; auth: () => Promise<Actor>; room: string };
 const files: Record<string, string> = {
   "index.html": "text/html;charset=utf-8",
   "game.js": "text/javascript;charset=utf-8",
+  "agent.js": "text/javascript;charset=utf-8",
   "diagnostics.js": "text/javascript;charset=utf-8",
   "turns.js": "text/javascript;charset=utf-8",
   "models.js": "text/javascript;charset=utf-8",
@@ -109,6 +118,11 @@ function wait(list: Set<Waiter>, kernel: boolean, signal: AbortSignal) {
 
 export function makeApp(options: Options) {
   const { rooms, kernel, platform } = options;
+  const bridge = platform?.agents;
+  const zone = platform?.zone;
+  const frameHost = zone && /^[a-z0-9.-]+(?::\d+)?$/i.test(zone)
+    ? zone
+    : "'none'";
   const waiters = new Map<string, Set<Waiter>>();
   const tickets = new Map<string, Player & { until: number }>();
   const sockets = new Map<WebSocket, Player>();
@@ -204,7 +218,7 @@ export function makeApp(options: Options) {
           source: "ws",
           error,
           initial: initial || undefined,
-          ...(!error && (!initial || isComputer(room)) &&
+          ...(!error && (!initial || isComputer(room) || room.agent) &&
             diagnostics(room, !initial)),
         }),
       );
@@ -252,7 +266,9 @@ export function makeApp(options: Options) {
         controller.signal,
         waitMs,
         (answer) => {
-          if (!closed) rooms.late(id, room.moves.length + 1, answer);
+          if (!closed) {
+            rooms.late(id, room.moves.length + 1, answer, revision + 1);
+          }
         },
         exact,
       );
@@ -275,15 +291,37 @@ export function makeApp(options: Options) {
       }
     } finally {
       clearTimeout(expiry);
-      thinking.delete(id);
+      if (thinking.get(id)?.controller === controller) thinking.delete(id);
     }
   }
+  function agentMove(room: Room, point: number, via: AgentResult["via"]) {
+    const turn = room.agent!.pending!;
+    const agent: AgentResult = {
+      source: via === "takeover" ? "local" : "agent",
+      via,
+      attempt: turn.attempt,
+      elapsedMs: Math.max(0, Date.now() - turn.started),
+      deliveryMs: turn.sent ? Math.max(0, Date.now() - turn.sent) : undefined,
+      reason: turn.error,
+    };
+    return command(
+      room.id,
+      agentSeat,
+      { type: "move", point, revision: room.revision },
+      "agent",
+      { agent },
+      performance.now(),
+    );
+  }
+  const monitor = bridge &&
+    watchMoves(bridge, rooms, kernel, changed, agentMove);
+
   function command(
     id: string,
     identity: Actor,
     input: Command,
     transport: MoveTrace["transport"],
-    verification: Verification | { ai: Decision },
+    verification: Verification | { ai: Decision } | { agent: AgentResult },
     start: number,
   ) {
     const commitStart = performance.now();
@@ -305,6 +343,13 @@ export function makeApp(options: Options) {
       }
     }
     play(room, identity, input);
+    if (room.agent) {
+      if ("agent" in verification) room.agent.results.push(verification.agent);
+      room.agent.pending = !room.winner && room.moves.length % 2 === 1
+        ? beginTurn()
+        : undefined;
+      room.agent.sequence++;
+    }
     rooms.put(
       room,
       performance.timeOrigin + start,
@@ -324,9 +369,12 @@ export function makeApp(options: Options) {
       serverMs: ms(committed - start),
     };
     latest.set(id, { committed, trace });
+    if (room.agent) monitor?.stop(id);
     changed(room);
-    if (room.winner) thinking.get(id)?.controller.abort();
-    else if (identity !== computer) void respond(room, false, waitMs, exact);
+    if (room.winner || input.type === "undo") {
+      thinking.get(id)?.controller.abort();
+      thinking.delete(id);
+    } else if (identity !== computer) void respond(room, false, waitMs, exact);
     return room;
   }
 
@@ -404,6 +452,19 @@ export function makeApp(options: Options) {
     const get = req.method === "GET";
     const post = req.method === "POST";
     if (get) {
+      if (path.startsWith("/frame/") && build.browser.includes(path.slice(7))) {
+        return new Response(
+          await Deno.readFile(
+            new URL("./sdk/" + path.slice(7), import.meta.url),
+          ),
+          {
+            headers: {
+              ...headers,
+              "content-type": "text/javascript;charset=utf-8",
+            },
+          },
+        );
+      }
       const file = path === "/" || /^\/room\/[a-f0-9-]{36}$/.test(path)
         ? "index.html"
         : path.slice(1);
@@ -415,7 +476,7 @@ export function makeApp(options: Options) {
               ...headers,
               "content-type": files[file],
               "content-security-policy":
-                "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'",
+                `default-src 'self'; frame-src ${frameHost}; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'`,
             },
           },
         );
@@ -435,7 +496,7 @@ export function makeApp(options: Options) {
       return reply(result);
     }
     const match =
-      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis))?$/
+      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis|agent))?$/
         .exec(
           path,
         );
@@ -443,18 +504,20 @@ export function makeApp(options: Options) {
     const action = match?.[2];
     if (get && action === "socket") return socketFor(req, id);
     const models = get && path === "/api/rooms/models";
+    const agents = get && path === "/api/rooms/agents";
     const stats = get && path === "/api/rooms/stats";
-    if (!match && !models && !stats && path !== "/api/rooms") {
+    if (!match && !models && !stats && !agents && path !== "/api/rooms") {
       throw new Problem(404, "找不到资源");
     }
     if (req.headers.get("x-gomoku") !== "1") throw new Problem(403, "请求无效");
     const auth = async () =>
       platform ? await actor(req, platform) : options.developer(req);
     const { identity, verification } = await verify(id, auth);
-    if (models || stats) {
+    if (models || stats || agents) {
       if (!platform || !identity.owner) {
         throw new Problem(403, "仅对安装账号开放");
       }
+      if (agents) return reply({ agents: await listAgents(bridge) });
       if (stats) {
         return reply({
           stats: rooms.stats(identity.id, url.searchParams.get("room")),
@@ -478,13 +541,42 @@ export function makeApp(options: Options) {
     }
     if (!match && post) {
       if (!identity.owner) throw new Problem(403, "只有安装账号可以创建对局");
-      const { did = "", opponent = "friend" } = await body(req);
+      const {
+        did = "",
+        opponent = "friend",
+        agentId,
+        waitMs = 120000,
+        undoLimit,
+      } = await body(req);
       if (typeof did !== "string") throw new Problem(400, "无效的 DID");
-      if (opponent !== "friend" && opponent !== "ai") {
+      if (opponent !== "friend" && opponent !== "ai" && opponent !== "agent") {
         throw new Problem(400, "无效的对手");
       }
-      let room = create(identity.id);
-      if (opponent === "ai") {
+      let room = create(identity.id, undoLimit);
+      if (opponent === "agent") {
+        if (
+          !platform || !bridge || did || typeof agentId !== "string" ||
+          ![60000, 120000, 300000, 600000].includes(waitMs)
+        ) throw new Problem(400, "无效的 Agent 对战参数");
+        const selected = (await listAgents(bridge)).find((item) =>
+          item.id === agentId
+        );
+        if (!selected?.writable) {
+          throw new Problem(403, "请选择自己的就绪且可读写的 Agent");
+        }
+        const existing = rooms.activeAgents().find((game) =>
+          game.host === identity.id && game.agent?.opponent.id === selected.id
+        );
+        if (existing) {
+          return reply({
+            state: rooms.state(existing, identity),
+            source: "resume",
+          });
+        }
+        room.agent = { opponent: selected, waitMs, sequence: 0, results: [] };
+        join(room, agentSeat.id);
+        rooms.put(room);
+      } else if (opponent === "ai") {
         if (did) throw new Problem(400, "AI 对局不接受好友 DID");
         join(room, computer.id);
         rooms.put(room);
@@ -504,7 +596,7 @@ export function makeApp(options: Options) {
     if (post && action === "join" && !platform) {
       const { secret } = await body(req);
       const room = rooms.get(id);
-      if (isComputer(room) || !sameSecret(room.secret, secret)) {
+      if (room.agent || isComputer(room) || !sameSecret(room.secret, secret)) {
         throw new Problem(403, "邀请链接无效");
       }
       if (join(room, identity.id)) {
@@ -515,6 +607,53 @@ export function makeApp(options: Options) {
     }
     const authorized = rooms.get(id);
     seat(authorized, identity);
+    if (action === "agent") {
+      if (!post || !identity.owner || !bridge || !authorized.agent) {
+        throw new Problem(403, "仅限本局房主");
+      }
+      const { op, request, revision, previousAttempt } = await body(req);
+      const room = rooms.get(id);
+      const game = room.agent;
+      if (
+        !game?.pending || room.winner || room.revision !== revision ||
+        game.pending.request !== request || room.moves.length % 2 !== 1
+      ) {
+        throw new Problem(409, "该手已更新，请查看当前棋盘");
+      }
+      if (op === "local") {
+        const moved = agentMove(
+          room,
+          shortlist(room.moves).choices[0],
+          "takeover",
+        );
+        return reply({
+          state: rooms.state(moved, identity),
+          source: "submit",
+          trace: latest.get(id)?.trace,
+        });
+      }
+      if (op === "retry") {
+        if (!game.pending.sent) throw new Problem(409, "尚未发送");
+        game.pending = beginTurn(game.pending);
+      } else if (op !== "claim") throw new Problem(400, "未知的 Agent 操作");
+      if (game.pending.sent) {
+        return reply({
+          state: rooms.state(room, identity),
+          source: "snapshot",
+        });
+      }
+      const message = instruction(room, bridge.bucketId, previousAttempt);
+      game.pending.sent = Date.now();
+      game.sequence++;
+      rooms.save(room);
+      changed(room);
+      monitor!.start(room);
+      return reply({
+        state: rooms.state(room, identity),
+        source: "snapshot",
+        ...message,
+      });
+    }
     if (get && action === "analysis") {
       if (!isComputer(authorized) || !identity.owner) {
         throw new Problem(403, "仅对自己的 AI 棋局开放");
@@ -575,6 +714,8 @@ export function makeApp(options: Options) {
       let wakeRevision: number | undefined;
       if (
         url.searchParams.get("after") === String(current.revision) &&
+        (!current.agent || !url.searchParams.has("seq") ||
+          url.searchParams.get("seq") === String(current.agent.sequence)) &&
         !current.winner
       ) {
         const list = waiters.get(id) ?? new Set<Waiter>();
@@ -603,7 +744,8 @@ export function makeApp(options: Options) {
         source,
         poll: { ...verification, waitMs },
         ...((advanced ||
-          (isComputer(room) && !url.searchParams.has("after"))) &&
+          ((isComputer(room) || room.agent) &&
+            !url.searchParams.has("after"))) &&
           diagnostics(room, wakeRevision === room.revision)),
       });
     }
@@ -624,6 +766,7 @@ export function makeApp(options: Options) {
     },
     async close() {
       closed = true;
+      monitor?.close();
       clearInterval(purge);
       for (const { controller } of thinking.values()) controller.abort();
       for (const socket of sockets.keys()) socket.close(1001);

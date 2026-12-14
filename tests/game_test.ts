@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { create, join, play, Rooms, view } from "../app/game.ts";
 import type { Platform } from "../app/platform.ts";
@@ -29,6 +30,7 @@ Deno.test("四向连五、长连、行尾不跨行、终局拒绝落子", () => 
       line[4],
     ]);
     assert.equal(room.winner, "black");
+    assert.equal(join(room, b.id), false);
     assert.deepEqual(room.line, step === 14 ? line.reverse() : line);
     assert.throws(() =>
       play(room, b, { type: "move", revision: 10, point: 220 })
@@ -168,6 +170,7 @@ Deno.test("找回对局仅含当前身份未结束的棋局，等待入座的邀
     const found = await white("");
     assert.deepEqual(found.rooms, [{
       id: state.id,
+      revision: 2,
       me: "white",
       turn: "white",
       count: 1,
@@ -343,6 +346,7 @@ Deno.test("模拟 Verify Hub 和 Control Panel，含四种回调、重放、邀�
     assert.equal(list.canCreate, false);
     assert.deepEqual(list.rooms, [{
       id: room,
+      revision: 1,
       me: "white",
       turn: "black",
       count: 0,
@@ -393,6 +397,13 @@ Deno.test("模拟 Verify Hub 和 Control Panel，含四种回调、重放、邀�
     assert.deepEqual(snapshot.state.moves, [5, 6]);
     assert.equal(snapshot.trace, undefined);
     assert.equal(snapshot.poll.resumeWindow, undefined);
+    await guest(path + "/play", { type: "undo", revision: 3 });
+    await owner(path + "/play", { type: "end", revision: 4 });
+    assert.equal((await callback("resume")).ok, true);
+    assert.equal((await guest(path)).state.winner, "ended");
+    await callback("prepare", undefined, secret, 403);
+    await callback("commit", undefined, secret, 403);
+    await callback("inspect", undefined, secret, 403);
   } finally {
     await server.close();
   }
@@ -480,5 +491,190 @@ Deno.test("内核确认较晚时，新版快照不冒用上一步的通知来源
   } finally {
     unlock.resolve();
     await server.close();
+  }
+});
+
+Deno.test("未入座的邀请可以撤销，零手对局任一方可提前结束，双方列表同步移除", async () => {
+  const server = serve();
+  try {
+    const { black, white, path, secret } = await players(server);
+    const stranger = server.client("c");
+    await stranger(path + "/play", { type: "end", revision: 0 }, 403);
+    const cancelled = await black(path + "/play", { type: "end", revision: 0 });
+    assert.equal(cancelled.state.winner, "ended");
+    assert.equal(cancelled.state.invitation, undefined);
+    assert.equal(cancelled.state.waiting, false);
+    await white(path + "/join", { secret }, 409);
+    assert.deepEqual((await black("")).rooms, []);
+    const next = await players(server);
+    await white(next.path + "/join", { secret: next.secret });
+    await black(next.path + "/play", { type: "end", revision: 0 }, 409);
+    const version = (await white("")).rooms[0].revision;
+    const close = await white(next.path + "/play", {
+      type: "end",
+      revision: version,
+    });
+    assert.equal(close.trace.action, "end");
+    assert.equal(close.state.resigned, false);
+    assert.equal(close.state.clock.activeMs, null);
+    assert.equal((await black(next.path)).state.winner, "ended");
+    assert.deepEqual((await black("")).rooms, []);
+    assert.deepEqual((await white("")).rooms, []);
+    for (const type of ["move", "undo", "resign", "end"]) {
+      await black(next.path + "/play", { type, revision: 2, point: 2 }, 409);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("1 至 3 次独立额度、悔棋回到自己落子前、未落子和过期版本不扣次数", async () => {
+  const server = serve();
+  try {
+    const black = server.client("a"), white = server.client("b");
+    for (const undoLimit of [0, 4, "2", null, 1.5]) {
+      await black("", { undoLimit }, 400);
+    }
+    for (const limit of [1, 2, 3]) {
+      const { state } = await black("", { undoLimit: limit });
+      const path = "/" + state.id;
+      const playPath = path + "/play";
+      await white(path + "/join", { secret: state.invitation.split("=")[1] });
+      await black(playPath, { type: "undo", revision: 1 }, 409);
+      let rev = 1;
+      for (let n = limit; n > 0; n--) {
+        await black(playPath, { type: "move", point: 112, revision: rev++ });
+        await white(playPath, { type: "undo", revision: rev }, 409);
+        await white(playPath, { type: "move", point: 113, revision: rev++ });
+        await black(playPath, { type: "undo", revision: rev - 1 }, 409);
+        await server.client("c")(
+          playPath,
+          { type: "undo", revision: rev },
+          403,
+        );
+        const undo = await white(playPath, { type: "undo", revision: rev++ });
+        assert.deepEqual(undo.state.moves, [112]);
+        assert.equal(undo.state.clock.times.length, 1);
+        assert.equal(undo.state.turn, "white");
+        assert.deepEqual(undo.state.undo, {
+          limit,
+          black: n,
+          white: n - 1,
+          count: 0,
+        });
+        await white(playPath, { type: "move", point: 114, revision: rev++ });
+        assert.equal((await black(path)).state.undo.count, 2);
+        const result = await black(playPath, { type: "undo", revision: rev++ });
+        assert.deepEqual(result.state.moves, []);
+        assert.deepEqual(result.state.clock.times, []);
+        assert.equal(result.state.turn, "black");
+        assert.equal(result.state.revision, rev);
+        assert.deepEqual(result.state.undo, {
+          limit,
+          black: n - 1,
+          white: n - 1,
+          count: 0,
+        });
+      }
+      await black(playPath, { type: "move", point: 112, revision: rev++ });
+      await white(playPath, { type: "move", point: 113, revision: rev++ });
+      await black(playPath, { type: "undo", revision: rev, undoLimit: 3 }, 409);
+      await white(playPath, { type: "undo", revision: rev }, 409);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("0.5.1 原局、Agent 局和棋钟只导入一次，悔棋和提前结束重启后仍有效", async () => {
+  const dir = await Deno.makeTempDir({ dir: "/tmp" });
+  const file = dir + "/gomoku.sqlite";
+  try {
+    const room = run([10, 11, 12]);
+    const oldAgent = {
+      ...run([]),
+      guest: "system:agent",
+      agent: {
+        opponent: { id: "jarvis" },
+        sequence: 0,
+        waitMs: 60000,
+        results: [],
+      },
+    };
+    for (
+      const [suffix, game] of [["", room], [
+        ".agents.sqlite",
+        oldAgent,
+      ]] as const
+    ) {
+      const old = new DatabaseSync(file + suffix);
+      old.exec(
+        "CREATE TABLE rooms(instance TEXT,id TEXT,expires INTEGER,data TEXT); PRAGMA user_version=1",
+      );
+      old.prepare("INSERT INTO rooms VALUES(?,?,?,?)").run(
+        "s",
+        game.id,
+        game.expires,
+        JSON.stringify({ ...game, rules: undefined }),
+      );
+      old.close();
+    }
+    const turns = new DatabaseSync(file + ".turns.sqlite");
+    turns.exec(
+      "CREATE TABLE history(instance TEXT,id TEXT,expires INTEGER,ply INTEGER,arrived INTEGER,started INTEGER,wait_ms INTEGER,decision TEXT,late TEXT); PRAGMA user_version=1",
+    );
+    for (let i = 0; i <= 3; i++) {
+      turns.prepare("INSERT INTO history VALUES(?,?,?,?,?,?,NULL,NULL,NULL)")
+        .run("s", room.id, room.expires, i, 1000 * i, 1000 * i);
+    }
+    turns.close();
+    let db = new Rooms(file, "s");
+    try {
+      assert.equal(db.active(a).length, 2);
+      const old = db.get(room.id);
+      assert.deepEqual(db.state(old, a).clock.times, [1000, 1000, 1000]);
+      assert.equal(db.activeAgents()[0].id, oldAgent.id);
+      play(old, b, { type: "undo", revision: 4 });
+      db.put(old);
+      const agent = db.get(oldAgent.id);
+      play(agent, a, { type: "end", revision: 1 });
+      db.put(agent);
+    } finally {
+      db.close();
+    }
+    db = new Rooms(file, "s");
+    try {
+      assert.equal(db.activeAgents().length, 0);
+      assert.equal(db.active(a).length, 1);
+      const restored = db.get(room.id);
+      assert.deepEqual(restored.moves, [10]);
+      assert.deepEqual(view(restored, a).undo, {
+        limit: 2,
+        black: 2,
+        white: 1,
+        count: 1,
+      });
+      const clock = db.state(restored, b).clock;
+      assert.deepEqual(clock.times, [1000]);
+      assert.ok(clock.activeMs !== null && clock.activeMs < 5000);
+      play(restored, b, { type: "move", point: 11, revision: 5 });
+      db.put(restored);
+      assert.ok(db.state(restored, b).clock.times[1]! < 5000);
+    } finally {
+      db.close();
+    }
+    const original = new DatabaseSync(file, { readOnly: true });
+    assert.equal(
+      original.prepare("PRAGMA user_version").get()?.user_version,
+      1,
+    );
+    assert.deepEqual(
+      JSON.parse(String(original.prepare("SELECT data FROM rooms").get()?.data))
+        .moves,
+      [10, 11, 12],
+    );
+    original.close();
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

@@ -446,30 +446,55 @@ h1:after {
   overflow-y: auto;
   margin: 20px 0 16px;
 }
-#games a {
-  display: flex;
+.gameRow {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
   align-items: center;
-  gap: 12px;
-  padding: 13px 12px;
-  text-align: left;
   border: 1px solid var(--line);
   border-radius: 11px;
   background: #ffffff06;
 }
+#games a {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+  padding: 12px 9px;
+  text-align: left;
+  border-radius: 10px 0 0 10px;
+}
+#games span {
+  min-width: 0;
+}
+#games button {
+  border-radius: 0 10px 10px 0;
+  padding: 0 10px;
+  align-self: stretch;
+  border-left: 1px solid var(--line);
+  font-size: 13px;
+  color: #f2bb9e;
+}
+#games button:is(:hover,:focus-visible), #endGame:hover {
+  background: #efaa7f16;
+}
 #games a:is(:hover,:focus-visible) {
   background: #f3ce9112;
-  border-color: var(--gold);
-  outline: none;
+}
+#games :is(a,button):focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: -2px;
 }
 #games .stone {
-  width: 26px;
+  width: 21px;
   flex-shrink: 0;
 }
 #games b {
+  display: block;
   font-size: 14px;
 }
 #games small {
   display: block;
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--muted);
 }
@@ -479,11 +504,28 @@ h1:after {
   font-size: 13px;
   white-space: nowrap;
 }
-#back {
-  display: inline-block;
+.gameActions, .gameLinks {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+}
+.gameLinks {
   color: #c7d6cc;
   font-size: 13px;
-  margin-top: 12px;
+}
+#back, #endGame {
+  padding: 8px 10px;
+  margin-top: 5px;
+}
+#endGame {
+  color: #efbea6;
+}
+#undo {
+  color: var(--gold);
+}
+#undo:disabled {
+  opacity: .55;
 }
 #target {
   display: grid;
@@ -1040,6 +1082,7 @@ dialog form {
   color: var(--gold);
   margin: 0 0 10px;
 }
+#undoSetting,
 #waitSetting {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -1050,11 +1093,13 @@ dialog form {
   padding-top: 14px;
   border-top: 1px solid var(--line);
 }
+#undoHint,
 #waitSetting p,
 .modelHeader,
 .modelSelect {
   grid-column: 1 / -1;
 }
+#undoLimit,
 #aiWait,
 #aiEffort {
   width: 120px;
@@ -1402,6 +1447,160 @@ dialog form {
 @media (max-width:359px) {
   #clocks strong {
     font-size: 17px;
+  }
+}
+#opponents:has(#myAgent:not([hidden])) {
+  grid-template-columns: 1fr 1fr 1.12fr;
+}
+#opponents:has(#myAgent:not([hidden])) button {
+  gap: 4px;
+  white-space: nowrap;
+}
+.player, .player > div, #chatPane h2, #chatName {
+  min-width: 0;
+}
+.player b, #chatName, #games b {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#agentSetup {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 34px;
+  gap: 8px;
+  font-size: 13px;
+  align-items: center;
+  margin: -5px 0 14px;
+}
+#agentWait {
+  grid-column: span 2;
+}
+#agentNote, #agentInfo, #chatStatus {
+  color: #bfd3c9;
+  font-size: 13px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+#agentNote {
+  grid-column: 1 / -1;
+}
+#agentInfo {
+  margin: -4px 0 12px;
+}
+#agentInfo.warning, #agentControls button:not(:disabled) {
+  color: var(--gold);
+}
+#agentControls {
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+#agentControls button {
+  flex: 1;
+  padding: 7px 0;
+  border: 1px solid #ddb36645;
+  background: #f3ce910b;
+}
+#agentControls button:disabled {
+  opacity: .55;
+}
+#chatPane {
+  min-width: 0;
+  border: 1px solid #bacfb334;
+  background: var(--ink);
+  border-radius: 18px;
+  width: 100%;
+  height: clamp(480px,calc(100svh - 172px),740px);
+  box-shadow: 0 24px 56px #0003;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#chatPane .inspectorHead {
+  padding: 10px 13px 10px 18px;
+  gap: 5px;
+}
+#chatPane h2 {
+  flex: 1;
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font: 500 16px/1.4 system-ui,sans-serif;
+  letter-spacing: .02em;
+}
+#chatPane h2 svg {
+  color: var(--gold);
+}
+#chatPane button, #reloadAgents {
+  width: 34px;
+  height: 34px;
+  color: var(--muted);
+}
+#chatPane button:hover, #reloadAgents:hover, #agentControls button:not(:disabled):hover {
+  background: #f3ce9115;
+  color: var(--gold);
+}
+#conversation {
+  flex: 1;
+  min-height: 0;
+  background: #0b211f;
+  border-block: 1px solid var(--line);
+}
+#conversation iframe {
+  border: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+#chatStatus {
+  padding: 9px 14px;
+  font-size: 12px;
+}
+@media (min-width:1180px) {
+  .frame.chatOpen {
+    width: min(96%,1510px);
+  }
+  .chatOpen main {
+    gap: clamp(14px,1.4vw,22px);
+    align-items: flex-start;
+  }
+  .chatOpen .board {
+    width: min(var(--size),calc(64vw - 300px));
+  }
+  .chatOpen aside {
+    width: clamp(300px,24vw,345px);
+    flex: none;
+  }
+  .chatOpen .play {
+    margin-inline: 18px;
+  }
+  .chatOpen .scenery {
+    height: clamp(90px,14svh,140px);
+  }
+  .chatOpen #chatPane {
+    flex: 1;
+  }
+}
+@media (min-width:941px) and (max-width:1179px) {
+  .chatOpen main {
+    flex-wrap: wrap;
+  }
+  .chatOpen #chatPane {
+    max-width: 950px;
+    height: 560px;
+  }
+  .chatOpen aside {
+    width: min(340px,34vw);
+  }
+}
+@media (max-width:940px) {
+  #chatPane {
+    height: max(460px,70svh);
+  }
+}
+@media (max-width:365px) {
+  #opponents svg {
+    display: none;
   }
 }
 @media (prefers-reduced-motion:reduce) {

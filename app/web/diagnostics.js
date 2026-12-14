@@ -63,6 +63,16 @@ addEventListener("pagehide", () => {
   if (timer !== undefined) save();
 });
 
+export function closeLog() {
+  if (timer !== undefined) save();
+  key = room = undefined;
+  selected = agentStats = undefined;
+  events.length = 0;
+  $("events").replaceChildren();
+  $("timings").hidden = $("aiSummary").hidden = true;
+  $("roomInfo").textContent = "";
+}
+
 export function openLog(state) {
   room = {
     game: state.id.replaceAll("-", "").slice(0, 16),
@@ -126,10 +136,10 @@ export function aiLabel(ai) {
 
 export function mergeLate(turns) {
   let updated = false;
-  for (const { ply, late } of turns) {
+  for (const { revision, late } of turns) {
     if (!late) continue;
     const item = events.find((e) =>
-      e.trace?.ai?.reason === "timeout" && e.trace.revision === ply + 1
+      e.trace?.ai?.reason === "timeout" && e.trace.revision === revision
     );
     if (item && !item.trace.ai.late) {
       item.trace.ai.late = late.ai;
@@ -143,7 +153,56 @@ export function mergeLate(turns) {
   }
 }
 
+let agentStats;
+export function syncAgentStats(agent) {
+  if (!agent) return;
+  const { results, waitMs, pending } = agent;
+  agentStats = {
+    waitMs,
+    pending: pending && {
+      attempt: pending.attempt,
+      claimed: !!pending.sent,
+      error: pending.error,
+    },
+    turns: results.map((
+      { source, via, attempt, elapsedMs, deliveryMs, reason },
+      index,
+    ) => ({
+      ply: 2 * (index + 1),
+      source,
+      via,
+      attempt,
+      elapsedMs,
+      deliveryMs,
+      reason,
+    })),
+  };
+  if ($("telemetry").open) summarizeAI();
+}
+
 function summarizeAI() {
+  if (agentStats) {
+    const outcomes = agentStats.turns;
+    const selected = outcomes.filter((o) => o.source === "agent");
+    const notifications = selected.filter((o) => o.via === "kevent").length;
+    const avg = selected.length
+      ? (selected.reduce((total, o) => total + o.elapsedMs, 0) /
+        selected.length / 1000).toFixed(1) + " 秒"
+      : "—";
+    const delay = events.find((e) => e.event === "move_to_idle");
+    $("aiSummary").hidden = false;
+    $("aiSummary").textContent = "Agent 选点 " + selected.length +
+      " 手 · 平均 " + avg +
+      " · 桶事件 " + notifications + " 手 · 查桶 " +
+      (selected.length - notifications) +
+      " 手 · 本地代下 " + (outcomes.length - selected.length) +
+      " 手 · Token 未知" +
+      (delay
+        ? " · 最近一次落子到会话空闲 " + (delay.durationMs / 1000).toFixed(1) +
+          " 秒"
+        : "");
+    return;
+  }
   const samples = events.filter((e) => e.trace?.ai).map((e) => e.trace.ai);
   $("aiSummary").hidden = !samples.length;
   if (!samples.length) return;
@@ -173,14 +232,33 @@ function inspect(item, button) {
   button.setAttribute("aria-current", "true");
   const { trace, poll } = item;
   const by = trace.side === "black" ? "黑" : "白";
-  const via = trace.ai ? "AI" : trace.transport === "ws" ? "WebSocket" : "HTTP";
+  const via = trace.agent
+    ? (trace.agent.source === "agent" ? "Agent" : "本地代下")
+    : trace.ai
+    ? "AI"
+    : trace.transport === "ws"
+    ? "WebSocket"
+    : "HTTP";
   $("turnTrace").textContent = "v" + trace.revision + " · " + by + "方" +
-    (trace.action === "resign" ? "认输" : "落子") + " · " + via + " 提交";
+    ({ resign: "认输", undo: "悔棋", end: "结束对局", move: "落子" })[
+      trace.action
+    ] + " · " + via + " 提交";
   $("ackMs").textContent = duration(item.ackMs);
   $("authMs").textContent = duration(trace.authMs);
   $("commitMs").textContent = duration(trace.commitMs);
   $("notifyMs").textContent = duration(item.notifyMs);
   const notes = ["服务端提交共 " + trace.serverMs + " ms"];
+  if (trace.agent) {
+    const a = trace.agent;
+    if (a.source === "agent") {
+      notes.unshift(
+        (a.via === "kevent" ? "桶事件" : "定时查桶") + " · 回传 " +
+          a.deliveryMs + " ms",
+      );
+    }
+    notes.push("本手第 " + a.attempt + " 次请求");
+    if (a.reason) notes.push("代下原因 " + a.reason);
+  }
   if (Number.isFinite(item.turnMs)) {
     notes.unshift("本手用时 " + (item.turnMs / 1000).toFixed(2) + " 秒");
   }
@@ -272,6 +350,7 @@ export function downloadLog(environment, revision, mode, appVersion) {
     seat: room?.seat,
     revision,
     mode,
+    agent: agentStats,
     records: events.map(line),
     events,
   };

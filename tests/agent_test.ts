@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import {
+  type AgentBridge,
+  bucketError,
+  directory,
+  instruction,
+  InvalidReply,
+  validateMove,
+} from "../app/agent.ts";
+import { Rooms } from "../app/game.ts";
+import { shortlist } from "../app/ai.ts";
+import { delay, serve } from "./support.ts";
+
+const owner = "alice", agentId = "jarvis.zone.invalid";
+const entry = {
+  agent_id: agentId,
+  agent_did: "did:bns:jarvis.zone",
+  owner_user_id: owner,
+  install: { state: "ready" },
+  permission_mode: "read_write",
+};
+const roster = directory(
+  [
+    { ...entry, agent_id: "readonly.zone.invalid", permission_mode: "read_only" },
+    { ...entry, owner_user_id: "other" },
+    { ...entry, install: { state: "starting" } },
+    { ...entry, agent_did: "" },
+    entry,
+  ],
+  owner,
+  agentId,
+);
+const options = { opponent: "agent", agentId };
+const ticket = (extra = {}) =>
+  "test." + btoa(JSON.stringify({
+    principal_kind: "user",
+    sub: owner,
+    exp: Math.floor(Date.now() / 1000) + 300,
+    ...extra,
+  })).replaceAll("=", "") + ".test";
+const unreachable = () => {
+  throw Error("不应调用 AICC 或签发邀请");
+};
+function fixture(read: AgentBridge["read"], path = ":memory:") {
+  const instance = "gomoku@alice";
+  const rooms = new Rooms(path, instance);
+  const server = serve({
+    rooms,
+    platform: {
+      owner,
+      instance,
+      zone: "zone.invalid",
+      verify: () => Promise.resolve(true),
+      chat: unreachable,
+      listModels: unreachable,
+      issue: unreachable,
+      agents: { bucketId: "user/gomoku/alice/moves", list: () => Promise.resolve(roster), read },
+    },
+    kernel: {
+      start: () => Promise.resolve(),
+      publish: () => Promise.resolve("kmsg"),
+      close: () => Promise.resolve(),
+    },
+  });
+  return { ...server, rooms, black: server.client(ticket()) };
+}
+
+async function open(server: ReturnType<typeof fixture>) {
+  const { state: { id } } = await server.black("", options);
+  const path = "/" + id;
+  const { state } = await server.black(path + "/play", { type: "move", point: 112, revision: 1 });
+  const request = state.agent.pending.request;
+  const claim = { op: "claim", revision: 2, request };
+  return { id, path, claim, valid: { revision: 2, request, point: shortlist([112]).choices[1] } };
+}
+
+Deno.test("Agent 只列出本人的就绪棋手，访客和只读棋手不能加入或取得棋谱", async () => {
+  const server = fixture(unreachable);
+  try {
+    const { black } = server;
+    const { agents } = await black("/agents");
+    assert.equal(agents.length, 2);
+    assert.ok(agents[0].main && agents[0].writable && !agents[1].writable);
+    await black("", { ...options, agentId: agents[1].id }, 403);
+    await black("", { ...options, agentId: "unknown" }, 403);
+    await black("", { ...options, waitMs: 1 }, 400);
+    const { id, path, claim, valid } = await open(server);
+    assert.equal((await black("", options, 200)).state.id, id);
+    const guest = server.client(
+      ticket({ resource_share: "inv-1", resource_share_did: "system:agent", restricted: true }),
+    );
+    await guest("/agents", undefined, 403);
+    await guest("", options, 403);
+    await guest(path, undefined, 403);
+    await guest(path + "/agent", claim, 403);
+    const room = server.rooms.get(id);
+    assert.equal(validateMove(valid, room), valid.point);
+    for (
+      const change of [{ point: 112 }, { point: 0 }, { point: "111" }, { extra: 1 }, {
+        revision: 3,
+      }, {
+        request: "stale",
+      }]
+    ) {
+      assert.throws(() => validateMove({ ...valid, ...change }, room), InvalidReply);
+    }
+    assert.equal(bucketError({ code: "no_such_key" }), null);
+    assert.equal(bucketError({ message: "permission_denied" }), "access");
+    assert.equal(bucketError({ code: "bucket_not_found" }), "missing");
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("双标签只领取一次，写入者错误暂停，重发令旧请求失效，本地代下后忽略迟到落点", async () => {
+  const later = Promise.withResolvers<unknown>();
+  let calls = 0;
+  const server = fixture((_key, agent) => {
+    assert.equal(agent, agentId);
+    if (++calls === 1) return Promise.reject(new InvalidReply("writer"));
+    return later.promise;
+  });
+  try {
+    const { black } = server;
+    const { path, claim, valid } = await open(server);
+    const act = path + "/agent";
+    const responses = await Promise.all([black(act, claim), black(act, claim)]);
+    assert.equal(responses.filter((r) => r.prompt).length, 1);
+    assert.equal((await black(path)).state.agent.pending.error, "writer");
+    const retry = await black(act, { ...claim, op: "retry" });
+    const request = retry.state.agent.pending.request;
+    assert.notEqual(request, claim.request);
+    await black(act, { ...claim, op: "retry" }, 409);
+    const local = await black(act, { ...claim, op: "local", request });
+    assert.equal(local.trace.agent.source, "local");
+    assert.equal(local.trace.agent.attempt, 2);
+    later.resolve({ ...valid, request });
+    await delay(5);
+    assert.deepEqual((await black(path)).state.moves, [112, shortlist([112]).choices[0]]);
+    assert.equal(calls, 2);
+    const next = await black(path + "/play", { type: "move", point: 0, revision: 3 });
+    assert.equal(next.state.agent.pending.attempt, 1);
+    assert.equal(next.state.agent.results.length, 1);
+  } finally {
+    later.resolve(null);
+    await server.close();
+  }
+});
+
+Deno.test("Agent 仅在连续且上手已采纳时沿用规则，重发必带本手命令", async () => {
+  let response: unknown;
+  const server = fixture(() => Promise.resolve(response));
+  try {
+    const { id, path, claim, valid } = await open(server);
+    const { black } = server;
+    const act = path + "/agent";
+    response = valid;
+    const first = await black(act, { ...claim, previousAttempt: 1 });
+    assert.equal(first.promptMode, "full");
+    assert.ok(first.prompt.includes(claim.request + ".json"));
+    assert.ok(!first.prompt.includes(id));
+    const { state } = await black(path + "/play", { type: "move", revision: 3, point: 0 });
+    const room = server.rooms.get(id);
+    for (const prior of [undefined, null, "1", 0, 2]) {
+      assert.equal(instruction(room, "user/gomoku/alice/moves", prior).promptMode, "full");
+    }
+    const next = {
+      op: "claim",
+      request: state.agent.pending.request,
+      revision: 4,
+      previousAttempt: 1,
+    };
+    const brief = await black(act, next);
+    assert.equal(brief.promptMode, "compact");
+    const [header, body, extra] = brief.prompt.split("\n");
+    assert.ok(header.includes(id.slice(0, 8)));
+    assert.equal(extra, undefined);
+    assert.deepEqual(JSON.parse(body), {
+      moves: [112, valid.point, 0],
+      choices: shortlist(state.moves).choices,
+      request: next.request,
+      revision: 4,
+    });
+    assert.equal((await black(path)).state.agent.pending.error, "invalid");
+    const retry = await black(act, { ...next, op: "retry" });
+    assert.equal(retry.promptMode, "full");
+    assert.ok(retry.prompt.includes("buckyos bucket put"));
+    assert.ok(retry.prompt.includes(retry.state.agent.pending.request + ".json"));
+    assert.ok(!retry.prompt.includes(next.request));
+    const moved = await black(act, {
+      op: "local",
+      revision: 4,
+      request: retry.state.agent.pending.request,
+    });
+    const point = Array.from({ length: 225 }, (_, i) => i).find((i) =>
+      !moved.state.moves.includes(i)
+    );
+    const after = await black(path + "/play", { type: "move", revision: 5, point });
+    const recovered = await black(act, {
+      op: "claim",
+      revision: 6,
+      request: after.state.agent.pending.request,
+      previousAttempt: 2,
+    });
+    assert.equal(recovered.promptMode, "full");
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("认输后不接收在途 Agent 落子", async () => {
+  const later = Promise.withResolvers<unknown>();
+  const server = fixture(() => later.promise);
+  try {
+    const { path, claim, valid } = await open(server);
+    await server.black(path + "/agent", claim);
+    await server.black(path + "/play", { type: "resign", revision: 2 });
+    later.resolve(valid);
+    await delay(5);
+    const { state } = await server.black(path);
+    assert.equal(state.winner, "white");
+    assert.deepEqual(state.moves, [112]);
+    assert.equal(state.agent.pending, undefined);
+  } finally {
+    later.resolve(null);
+    await server.close();
+  }
+});
+
+for (const timeout of [false, true]) {
+  Deno.test("服务重启后 Agent " + (timeout ? "已超时不补发" : "从原请求恢复落子"), async () => {
+    const dir = await Deno.makeTempDir();
+    const file = dir + "/games.sqlite";
+    let server = fixture(() => Promise.reject({ code: "no_such_key" }), file);
+    try {
+      const { id, path, claim, valid } = await open(server);
+      await server.black(path + "/agent", claim);
+      if (timeout) {
+        const room = server.rooms.get(id);
+        room.agent!.pending!.sent = Date.now() - 120001;
+        server.rooms.save(room);
+      }
+      await server.close();
+      let reads = 0;
+      server = fixture((key) => {
+        reads++;
+        assert.equal(key, "turns/" + claim.request + ".json");
+        return Promise.resolve(valid);
+      }, file);
+      const { state } = await server.black(path);
+      if (timeout) {
+        assert.equal(state.agent.pending.error, "timeout");
+        assert.equal((await server.black(path + "/agent", claim)).prompt, undefined);
+        assert.equal(reads, 0);
+      } else {
+        assert.deepEqual(state.moves, [112, valid.point]);
+        assert.equal(state.agent.results[0].source, "agent");
+        assert.equal(reads, 1);
+      }
+    } finally {
+      await server.close();
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+}
+
+Deno.test("悔棋和提前结束使待回传的 Agent 请求失效，允许再开同一棋手", async () => {
+  const first = Promise.withResolvers<unknown>(), next = Promise.withResolvers<unknown>();
+  let reply = first;
+  const server = fixture(() => reply.promise);
+  try {
+    const { id, path, claim, valid } = await open(server);
+    const { black } = server;
+    const act = path + "/agent";
+    await black(act, claim);
+    const undone = await black(path + "/play", { type: "undo", revision: 2 });
+    assert.equal(undone.state.agent.pending, undefined);
+    await black(act, claim, 409);
+    reply = next;
+    const { state } = await black(path + "/play", { type: "move", point: 112, revision: 3 });
+    const request = state.agent.pending.request;
+    assert.notEqual(request, claim.request);
+    const message = await black(act, { op: "claim", revision: 4, request, previousAttempt: 1 });
+    assert.equal(message.promptMode, "full");
+    first.resolve(valid);
+    await delay(10);
+    assert.equal((await black(path)).state.agent.pending.request, request);
+    await black(path + "/play", { type: "end", revision: 4 });
+    next.resolve({ ...valid, revision: 4, request });
+    await delay(10);
+    const ended = (await black(path)).state;
+    assert.equal(ended.winner, "ended");
+    assert.equal(ended.agent.pending, undefined);
+    assert.deepEqual(ended.moves, [112]);
+    assert.deepEqual(ended.agent.results, []);
+    assert.notEqual((await black("", options)).state.id, id);
+  } finally {
+    first.resolve(null);
+    next.resolve(null);
+    await server.close();
+  }
+});
