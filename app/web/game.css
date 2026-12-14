@@ -1484,10 +1484,29 @@ dialog form {
   align-items: center;
   margin: -5px 0 14px;
 }
-#agentWait, #agentRules {
+#challengeSetup {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+#challengeSetup p {
+  grid-column: 1 / -1;
+  color: var(--gold);
+  line-height: 1.55;
+}
+#challengeInfo {
+  overflow-wrap: anywhere;
+  margin: 0 0 10px;
+}
+#challengeUsage {
+  color: var(--gold);
+}
+#agentMode, #agentWait, #agentRules {
   grid-column: span 2;
 }
-#agentNote, #agentInfo, #chatStatus {
+#agentNote, #agentInfo, #chatStatus, #challengeInfo {
   color: #bfd3c9;
   font-size: 13px;
   line-height: 1.6;

@@ -238,6 +238,14 @@ function button(name, label, symbol, disabled = false) {
   $("action").disabled = disabled;
   $("action").classList.toggle("quiet", name === "resign" || name === "new");
 }
+function challengeTurn(room) {
+  if (room.turn === "black") return "等待好友落子";
+  if (room.challenge.phase === "paused") {
+    return room.me === "host" ? "等待你处理" : "等待房主处理";
+  }
+  if (room.challenge.phase === "queued") return "等待发送棋谱";
+  return "等待 Agent 落子";
+}
 function showGames({ rooms, canCreate }) {
   const games = $("games");
   games.replaceChildren();
@@ -253,6 +261,7 @@ function showGames({ rooms, canCreate }) {
       "opponents",
       "target",
       "aiInfo",
+      "challengeInfo",
       "agentSetup",
     ]
   ) {
@@ -269,20 +278,26 @@ function showGames({ rooms, canCreate }) {
     const link = el(row, "a");
     link.href = "/room/" + room.id;
     link.onclick = (event) => follow(event, room.id);
-    el(link, "i", "stone " + room.me);
+    const host = room.me === "host";
+    el(link, "i", "stone " + (host ? "white" : room.me));
     const label = el(link, "span");
-    const side = room.me === "black" ? "执黑" : "执白";
+    const side = host
+      ? "管理 · " + room.agent
+      : room.challenge
+      ? "挑战好友的 Agent"
+      : room.agent || (room.ai ? opponent() : room.me === "black" ? "执黑" : "执白");
     const turn = room.waiting
       ? "等待好友入座"
       : room.turn === room.me
       ? "轮到你了"
+      : room.challenge
+      ? challengeTurn(room)
       : room.ai
       ? "AI 思考中"
       : room.agent
       ? "等待 Agent"
       : "等待好友落子";
-    el(label, "b").textContent = (room.agent || (room.ai ? opponent() : side)) +
-      " · " + turn;
+    el(label, "b").textContent = side + " · " + turn;
     const time = new Date(room.expires).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit",
@@ -291,7 +306,7 @@ function showGames({ rooms, canCreate }) {
     el(label, "small").textContent = `${room.count} 手 · ${time} 到期 · ${
       room.id.slice(0, 6)
     }`;
-    el(link, "strong").textContent = room.waiting ? "查看邀请" : "继续对局";
+    el(link, "strong").textContent = room.waiting ? "查看邀请" : host ? "管理对局" : "继续对局";
     const end = el(row, "button");
     end.textContent = room.waiting ? "撤销" : "结束";
     end.setAttribute("aria-haspopup", "dialog");
@@ -316,20 +331,44 @@ function selectOpponent(ai, personal = false) {
 $("myAgent").onclick = () => selectOpponent(false, true);
 $("friend").onclick = () => selectOpponent(false);
 $("computer").onclick = () => selectOpponent(true);
+$("challengerDid").oninput = () => message("");
+$("agentMode").onchange = () => {
+  message("");
+  render();
+};
 function render(pop = false) {
   const ai = state ? state.ai : versusAI;
   const personal = state ? !!state.agent : versusAgent;
+  const challenge = state ? !!state.challenge : personal && $("agentMode").value === "challenge";
+  const host = state ? state.me === "host" : challenge;
   const chessPlayer = state?.agent?.opponent ?? (personal && agent.selected());
   $("waitSetting").hidden = !zone || personal || state && !ai;
   $("undoSetting").hidden = joining;
   $("undoLimit").disabled = !!state;
   if (state) {
     $("undoLimit").value = String(state.undo.limit);
-    $("undoHint").textContent =
-      `本局已固定 · 黑棋剩 ${state.undo.black} 次 · 白棋剩 ${state.undo.white} 次`;
+    $("undoHint").textContent = challenge
+      ? `本局已固定 · 黑棋剩 ${state.undo.black} 次 · Agent 不悔棋`
+      : `本局已固定 · 黑棋剩 ${state.undo.black} 次 · 白棋剩 ${state.undo.white} 次`;
   }
   $("myAgent").hidden = !zone;
   $("agentSetup").hidden = !personal || !!state;
+  $("challengeSetup").hidden = !challenge || !!state;
+  const note = $("challengeInfo");
+  note.hidden = !state || !challenge || !!state.winner;
+  if (!note.hidden) {
+    note.textContent = host
+      ? (state.waiting
+        ? `仅限 ${state.agent.challenge.did} 入座，已授权 ${state.agent.challenge.limit} 次。` +
+          "跨区好友在邀请页点 DID 下的「继续」，验证后返回接受邀请。"
+        : "你是房主，负责管理本局。") +
+        "请保持本页在线，好友落子后自动发送棋谱。"
+      : state.challenge.phase === "paused"
+      ? "本手已暂停，等待房主处理后继续。"
+      : state.challenge.phase === "queued"
+      ? "房主在线且会话就绪后，才会发送本手棋谱。"
+      : "由好友的设备发送棋谱，你只需要落黑棋。";
+  }
   $("games").hidden = true;
   $("seats").hidden = false;
   $("opponents").hidden = !!state || !!pathId;
@@ -355,13 +394,17 @@ function render(pop = false) {
       : "本地计算 · 不消耗 AI 额度";
   }
   $("back").hidden = state
-    ? !!state.winner && !ai && !personal
+    ? !!state.winner && (challenge || !ai && !personal)
     : !($("games").childElementCount || pathId);
-  const mine = state?.me ?? (joining ? "white" : "black");
+  const mine = host ? "host" : state?.me ?? (joining ? "white" : "black");
   for (const color of ["black", "white"]) {
     const self = color === mine;
     $(color).querySelector("b").textContent = self
       ? "我"
+      : challenge && color === "black"
+      ? state?.waiting ? "待入座" : "好友"
+      : challenge && !host
+      ? "好友的 Agent"
       : personal
       ? chessPlayer?.name || "Agent"
       : ai
@@ -375,6 +418,9 @@ function render(pop = false) {
     if (joining) {
       heading("好友来邀", "接受邀请后，你将执白棋");
       button("join", "接受邀请", "check");
+    } else if (challenge) {
+      heading("好友挑战", "好友执黑，你的 Agent 执白");
+      button("create", "授权并创建邀请", "link", !chessPlayer);
     } else if (personal) {
       heading("Agent 对战", "你执黑先手，每位棋手同时下一局");
       button("create", "开始 Agent 对战", "chatIcon", !chessPlayer);
@@ -395,20 +441,20 @@ function render(pop = false) {
   $("endGame").hidden = !!winner;
   $("endGame").disabled = !!pending || !connected;
   $("endGame").textContent = waiting ? "撤销邀请" : "结束对局";
-  $("undo").hidden = waiting || !!winner;
-  $("undo").textContent = "悔棋 · " + state.undo[me] + " 次";
+  $("undo").hidden = waiting || !!winner || host;
+  if (!host) $("undo").textContent = "悔棋 · " + state.undo[me] + " 次";
   $("undo").disabled = !state.undo.count || !!pending || !connected;
   const previous = moves.at(-1);
   const detail = moves.length
     ? `第 ${moves.length} 手 · ${moves.length % 2 ? "黑" : "白"}棋 ${
       coord(previous)
     }`
-    : "黑棋先手，点击交叉点落子";
+    : host ? "好友执黑先手，你可以观战或结束对局" : "黑棋先手，点击交叉点落子";
   $("roomInfo").textContent = `棋局 ${state.id.slice(0, 8)} · ${
-    me === "black" ? "执黑" : "执白"
+    host ? "房主管理" : me === "black" ? "执黑" : "执白"
   } · 版本 ${revision} · ${new Date(state.expires).toLocaleString()} 到期`;
   if (waiting) {
-    heading("等待好友入座", "把邀请链接发给一位好友");
+    heading("等待好友入座", host ? "将链接发给指定好友" : "把邀请链接发给一位好友");
     $("invite").value = new URL(state.invitation, location.origin).href;
     button("copy", "复制邀请链接", "link");
   } else if (winner) {
@@ -419,7 +465,9 @@ function render(pop = false) {
         ? "和棋"
         : winner === me
         ? "你赢了"
-        : personal
+        : host && winner === "black"
+        ? "好友获胜"
+        : personal || challenge
         ? "Agent 获胜"
         : ai
         ? "AI 获胜"
@@ -431,14 +479,16 @@ function render(pop = false) {
         : detail,
     );
     button(
-      ai || personal ? "rematch" : "home",
-      me === "black" || !zone ? "再来一局" : "返回首页",
+      !challenge && (ai || personal) ? "rematch" : "home",
+      !challenge && (me === "black" || !zone) ? "再来一局" : "返回首页",
       "restart",
     );
   } else {
     heading(
       me === turn
         ? "轮到你了"
+        : challenge
+        ? challengeTurn(state)
         : ai
         ? "AI 思考中"
         : personal
@@ -446,7 +496,10 @@ function render(pop = false) {
         : "等待好友落子",
       detail,
     );
-    button("resign", "认输", "flag", !!pending || !connected);
+    if (host) {
+      action = undefined;
+      $("action").hidden = true;
+    } else button("resign", "认输", "flag", !!pending || !connected);
   }
   drawBoard(moves, line, turn, me === turn && !pending && connected, pop);
 }
@@ -470,13 +523,15 @@ function drawBoard(moves = [], line = [], turn, canMove = false, pop = false) {
     );
   });
 }
+function sequence(room) {
+  return room?.agent?.sequence ?? room?.challenge?.sequence;
+}
 function accept(
   { state: next, source, error, trace, poll, notifyMs, sinceCommitMs, initial },
 ) {
   if (state && (next.id !== state.id || next.revision < state.revision)) return;
-  if (state?.agent && next.agent?.sequence < state.agent.sequence) return;
-  const agentChanged = state?.agent &&
-    next.agent?.sequence !== state.agent.sequence;
+  if (sequence(next) < sequence(state)) return;
+  const agentChanged = state && sequence(next) !== sequence(state);
   const previous = state?.revision ?? openLog(next);
   const undone = state && next.moves.length < state.moves.length;
   if (undone) lastAI = undefined;
@@ -504,7 +559,7 @@ function accept(
   if (next.agent && (agentChanged || fresh)) syncAgentStats(next.agent);
   syncTurns(next, () => api(apiBase() + "/analysis"));
   if (moved) ring();
-  if (agentChanged && next.agent.pending?.error) {
+  if (agentChanged && next.agent?.pending?.error) {
     log("Agent · 暂停 · " + next.agent.pending.error, {
       kind: "agent",
       event: next.agent.pending.error,
@@ -518,7 +573,9 @@ function accept(
       snapshot: "快照回查",
       submit: "HTTP 提交",
       join: "受邀入座",
-      create: next.agent
+      create: next.challenge
+        ? "创建好友挑战"
+        : next.agent
         ? "开始 Agent 对战"
         : next.ai
         ? "开始人机对战"
@@ -653,7 +710,7 @@ async function connect(retries = 0) {
         const first = !connected;
         const path = apiBase() + "?via=" + mode +
           (first ? "" : "&after=" + state.revision +
-            (state.agent ? "&seq=" + state.agent.sequence : ""));
+            (sequence(state) === undefined ? "" : "&seq=" + sequence(state)));
         const data = await api(path, undefined, signal);
         if (serial !== epoch) return;
         if (first) {
@@ -755,7 +812,10 @@ function leaveRoom(next) {
   state = lastAI = pathId = undefined;
   joining = false;
   $("undo").hidden = $("endGame").hidden = true;
-  $("invite").value = $("did").value = "";
+  $("invite").value = $("did").value = $("challengerDid").value = "";
+  $("agentMode").value = "self";
+  $("sendLimit").value = "30";
+  $("challengeInfo").textContent = "";
   $("audience").value = "directed";
   $("did").hidden = false;
   restoreLimit();
@@ -804,7 +864,7 @@ function failure(error) {
   status("未连接", "warning");
   $("target").hidden = true;
   $("opponents").hidden = true;
-  $("aiInfo").hidden = true;
+  $("aiInfo").hidden = $("challengeInfo").hidden = true;
   $("agentSetup").hidden = true;
   $("back").hidden = !pathId;
   heading(
@@ -826,7 +886,9 @@ function confirmAction(type, room) {
     : room.waiting
     ? "撤销后邀请链接立即失效，棋局将从列表移除。"
     : "双方将立即停局，本局从列表移除，不计胜负。";
-  const cost = (room.ai || room.agent) && zone
+  const cost = room.challenge && undo
+    ? "已使用的发送次数不会退回。"
+    : (room.ai || room.agent) && zone
     ? "已发出的 AI 请求仍可能计费。"
     : "";
   $("confirmHeading").textContent = "确认" + verb + "？";
@@ -922,23 +984,21 @@ $("action").onclick = async () => {
     return;
   }
   if (action !== "create" && action !== "join") return;
+  const challenge = versusAgent && $("agentMode").value === "challenge";
   const directed = !versusAI && !versusAgent && zone &&
     $("audience").value === "directed";
-  const did = directed ? $("did").value.trim() : "";
+  const did = challenge ? $("challengerDid").value.trim() : directed ? $("did").value.trim() : "";
+  if (challenge && !did) {
+    $("challengerDid").focus();
+    return message("挑战局需要指定好友 DID");
+  }
   if (directed && !did) {
     $("did").focus();
     return message("请填写好友 DID，或选择持链接登录");
   }
   $("action").disabled = $("back").inert = true;
   $("friend").disabled = $("computer").disabled = $("myAgent").disabled = true;
-  if (versusAgent) {
-    $("agentSelect").disabled =
-      $("agentRules").disabled =
-      $("reloadAgents").disabled =
-      $("agentWait")
-        .disabled =
-        true;
-  }
+  $("agentSetup").inert = true;
   try {
     const result = joining
       ? await api("/api/rooms/" + pathId + "/join", { secret })
@@ -950,10 +1010,14 @@ $("action").onclick = async () => {
             : versusAI
             ? { opponent: "ai" }
             : { did }),
+          ...(challenge && { opponent: "challenge", did, sendLimit: Number($("sendLimit").value) }),
           undoLimit: Number($("undoLimit").value),
         },
       );
     enterRoom(result);
+    if (challenge && result.source === "resume") {
+      message("已回到原挑战局，沿用原有规则和授权。");
+    }
   } catch (e) {
     if (e.status === 401 || joining) failure(e);
     else {
@@ -974,14 +1038,7 @@ $("action").onclick = async () => {
       $("computer").disabled =
       $("myAgent").disabled =
         false;
-    if (versusAgent) {
-      $("agentSelect").disabled =
-        $("agentRules").disabled =
-        $("reloadAgents").disabled =
-        $("agentWait")
-          .disabled =
-          false;
-    }
+    $("agentSetup").inert = false;
   }
 };
 

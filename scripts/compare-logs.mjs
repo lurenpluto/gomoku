@@ -91,12 +91,14 @@ export function compare(first, second) {
   ) {
     throw Error("请使用 0.1.2 或更新版本导出的结构化记录");
   }
+  const challenge = logs.some((log) => log.seat === "host");
+  const other = challenge ? "host" : "white";
   if (
     !first.game || first.game !== second.game ||
     !logs.some((log) => log.seat === "black") ||
-    !logs.some((log) => log.seat === "white")
+    !logs.some((log) => log.seat === other)
   ) {
-    throw Error("需要同一局黑白双方各一份记录");
+    throw Error("需要同一局黑方和白方或挑战房主各一份记录");
   }
   const moves = new Map();
   const groups = new Map();
@@ -113,7 +115,8 @@ export function compare(first, second) {
       moves.set(trace.traceId, pair);
     }
   }
-  for (const { black, white } of moves.values()) {
+  for (const pair of moves.values()) {
+    const black = pair.black, white = pair[other];
     if (
       !black || !white || black.revision !== white.revision ||
       black.trace.side !== white.trace.side
@@ -121,9 +124,11 @@ export function compare(first, second) {
     const [sent, peer] = black.trace.side === "black"
       ? [black, white]
       : [white, black];
-    const name = (sent === black ? "黑" : "白") + " · " +
-      (sent.trace.transport === "ws" ? "WS" : "HTTP") + " → " +
-      (sources[peer.source] ?? "其他");
+    const source = challenge && sent === white
+      ? "白 · Agent 回传"
+      : (sent === black ? "黑" : "白") + " · " +
+        (sent.trace.transport === "ws" ? "WS" : "HTTP");
+    const name = source + " → " + (sources[peer.source] ?? "其他");
     const group = groups.get(name) ?? [];
     group.push({ sent, peer });
     groups.set(name, group);
@@ -134,6 +139,7 @@ export function compare(first, second) {
     "手数": group.length,
     "本端确认": stats(group.map((r) => r.sent.ackMs)),
     "提交鉴权": stats(group.map((r) => r.sent.trace.authMs)),
+    ...(challenge && { "领取至回传": stats(group.map((r) => r.sent.trace.agent?.deliveryMs)) }),
     "棋局处理": stats(group.map((r) => r.sent.trace.commitMs)),
     "接收端通知就绪": stats(group.map((r) => r.peer.notifyMs)),
     "接收请求鉴权": stats(group.map((r) => r.peer.poll?.authMs)),
@@ -169,7 +175,7 @@ if (
       );
       console.table(r.rows);
     } else if (files.length !== 2) {
-      throw Error("请传入一份人机对战记录，或同一局黑白双方各一份记录");
+      throw Error("请传入一份人机对战记录，或同一局黑方与白方或挑战房主各一份记录");
     } else {
       const result = compare(
         ...files.map((file) => JSON.parse(readFileSync(file, "utf8"))),

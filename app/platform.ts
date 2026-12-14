@@ -189,6 +189,13 @@ export async function actor(req: Request, platform: Platform): Promise<Actor> {
   return { id: claims.sub, owner: true, expires: claims.exp * 1000 };
 }
 
+const didChallengePrefix = "challenge-did-";
+
+function didChallenge(room: Room) {
+  const did = room.agent?.challenge?.did;
+  return !!did && /^did:bns:[a-z0-9-]+$/.test(did);
+}
+
 export async function invite(
   platform: Platform,
   rooms: Rooms,
@@ -198,10 +205,13 @@ export async function invite(
   if (did && !/^did:[a-z0-9]+:[^\s*\/#?%]{1,240}$/.test(did)) {
     throw new Problem(400, "请输入有效的好友 DID");
   }
+  if (room.agent && (!did || room.agent.challenge?.did !== did)) {
+    throw new Problem(400, "挑战局需要指定好友 DID");
+  }
   rooms.put(room);
   try {
     const res = await platform.issue({
-      resource_id: room.id,
+      resource_id: didChallenge(room) ? didChallengePrefix + room.id : room.id,
       request_id: room.id,
       callback_secret: room.secret,
       audience: did ? { kind: "directed", did } : { kind: "open" },
@@ -209,13 +219,17 @@ export async function invite(
     });
     const current = rooms.get(room.id);
     if (
-      !res.invite_id || current.share !== res.invite_id ||
+      current.winner || !res.invite_id || current.share !== res.invite_id ||
       new URL(res.url).protocol !== "https:"
     ) throw Error();
     current.invitation = res.url;
     rooms.put(current);
     return current;
   } catch {
+    if (room.agent?.challenge) {
+      room.winner = "ended";
+      rooms.save(room);
+    }
     throw new Problem(
       502,
       `签发失败，请检查${
@@ -234,19 +248,21 @@ export function callback(
   const denied = new Problem(403, "邀请无效或已被接受");
   const {
     operation,
-    resource_id: id,
+    resource_id,
     invite_id: invite,
     callback_secret,
     did,
   } = body;
   if (
-    typeof id !== "string" || typeof invite !== "string" ||
+    typeof resource_id !== "string" || typeof invite !== "string" ||
     !invite.startsWith("inv-")
   ) throw denied;
-  const room = rooms.get(id);
+  const didOnly = resource_id.startsWith(didChallengePrefix);
+  const room = rooms.get(didOnly ? resource_id.slice(didChallengePrefix.length) : resource_id);
   if (
+    (didOnly && !didChallenge(room)) ||
     (room.winner === "ended" && operation !== "resume") ||
-    room.agent || isComputer(room) ||
+    (room.agent && !room.agent.challenge) || isComputer(room) ||
     !sameSecret(room.secret, callback_secret) ||
     (room.share && room.share !== invite)
   ) throw denied;
@@ -258,16 +274,18 @@ export function callback(
     return {
       ok: true,
       sharer: platform.owner,
-      title: "松间五子棋 · 双人对局",
+      title: room.agent?.challenge ? "松间五子棋 · 执黑挑战好友的 Agent" : "松间五子棋 · 双人对局",
       operations: ["read", "play"],
       expires_at: Math.floor(room.expires / 1000),
-      methods: { did_login: true, oauth: true, password: true },
+      methods: { did_login: true, oauth: !didOnly, password: !didOnly },
     };
   }
   if (
     !room.share || typeof did !== "string" || !did.startsWith("did:") ||
     did.length > 256
   ) throw denied;
+  if (room.agent?.challenge && (did !== room.agent.challenge.did ||
+    (!room.invitation && operation !== "resume"))) throw denied;
   if (operation === "resume") return { ok: room.guest === did };
   if (room.guest && room.guest !== did) throw denied;
   if (operation === "prepare") {

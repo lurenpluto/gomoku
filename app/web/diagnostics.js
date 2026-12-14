@@ -173,6 +173,10 @@ export function syncAgentStats(agent) {
   if (!agent) return;
   const { results, waitMs, pending } = agent;
   agentStats = {
+    ...(agent.challenge && { sends: {
+      used: agent.challenge.used,
+      limit: agent.challenge.limit,
+    } }),
     skill: agent.skill,
     waitMs,
     pending: pending && {
@@ -253,15 +257,17 @@ function inspect(item, button) {
   selected = button;
   button.setAttribute("aria-current", "true");
   const { trace, poll } = item;
-  const by = trace.side === "black" ? "黑" : "白";
+  const by = trace.side === "host" ? "房主" : trace.side === "black" ? "黑方" : "白方";
   const via = trace.agent
     ? (trace.agent.source === "agent" ? "Agent" : "本地代下")
     : trace.ai
     ? "AI"
+    : trace.transport === "agent"
+    ? "Agent"
     : trace.transport === "ws"
     ? "WebSocket"
     : "HTTP";
-  $("turnTrace").textContent = "v" + trace.revision + " · " + by + "方" +
+  $("turnTrace").textContent = "v" + trace.revision + " · " + by +
     ({ resign: "认输", undo: "悔棋", end: "结束对局", move: "落子" })[
       trace.action
     ] + " · " + via + " 提交";

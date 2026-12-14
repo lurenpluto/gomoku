@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { compare } from "../scripts/compare-logs.mjs";
 import { mkdirSync, readFileSync } from "node:fs";
 
 const root = process.env.BUCKYOS_ROOT || "/opt/buckyos";
@@ -80,10 +81,17 @@ try {
   await page.reload();
   await page.locator("#cells .white").waitFor();
   await page.frameLocator("#conversation iframe").locator('body[data-target="session"]').waitFor();
+  const conversation = page.frameLocator("#conversation iframe").locator("body");
+  const copy = conversation.locator("#message-copy");
+  assert.equal(await conversation.evaluate(() => document.featurePolicy.allowsFeature("clipboard-read")), false);
+  await copy.hover();
+  await copy.click();
+  await conversation.locator("#message-copy[data-result]").waitFor();
+  assert.equal(await copy.getAttribute("data-result"), "copied");
+  console.log("会话跨域复制成功，未授予剪贴板读取");
   await page.click("#hideChat");
   assert.equal(await page.isVisible("#chatPane"), false);
   await page.click("#showChat");
-  const conversation = page.frameLocator("#conversation iframe").locator("body");
   const holdReply = () =>
     conversation.evaluate(() => {
       globalThis.waitForReply = new Promise((resolve) => {
@@ -136,6 +144,7 @@ try {
   const sent = report.events.filter((e) => e.promptMode).toReversed();
   const first = await prompts();
   assert.equal(first.length, count);
+  assert.ok(first.every((item) => !item.marked));
   assert.deepEqual(first.map((x) => x.mode), ["full", ...Array(count - 1).fill("compact")]);
   assert.equal(new Set(first.map((x) => x.game)).size, 1);
   assert.deepEqual(
@@ -316,6 +325,145 @@ try {
     "补全",
     sentSkill[1].chars,
   );
+  await page.click("#endGame:enabled");
+  await page.click("#confirmCommand");
+  await page.getByText("对局已结束", { exact: true }).waitFor();
+  await page.click("#back");
+  await page.click("#myAgent");
+  await page.waitForSelector("#agentSelect:enabled");
+  await page.selectOption("#agentRules", "standard");
+  await page.selectOption("#agentMode", "challenge");
+  await page.click("#action");
+  await page.getByText("挑战局需要指定好友 DID").waitFor();
+  await page.fill("#challengerDid", "did:bns:bob");
+  await page.selectOption("#sendLimit", "10");
+  await page.screenshot({ path: "test-results/challenge-start.png", fullPage: true });
+  assert.equal(await page.isVisible("#message"), false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.click("#action");
+  await page.waitForSelector("#invite:visible");
+  await page.getByText(/跨区好友在邀请页点 DID 下的「继续」/).waitFor();
+  const invitation = await page.inputValue("#invite");
+  assert.equal(invitation, "https://zone.invalid/sso/share/inv-bob");
+  assert.equal(await page.locator("#conversation iframe").count(), 0);
+  const before = (await prompts()).length;
+  const guest = await browser.newPage({
+    viewport: { width: 390, height: 844 }, locale: "zh-CN", reducedMotion: "reduce",
+  });
+  guest.on("pageerror", (e) => errors.push(e.message));
+  guest.setDefaultTimeout(7500);
+  await guest.context().addCookies([{
+    url: base,
+    name: "buckyos_session_token",
+    value: "test." + Buffer.from(JSON.stringify({
+      principal_kind: "user", sub: "bob", restricted: true,
+      resource_share: "inv-bob", resource_share_did: "did:bns:bob",
+      exp: Math.floor(Date.now() / 1000) + 600,
+    })).toString("base64url") + ".test",
+  }]);
+  const visits = [];
+  guest.on("request", (r) => visits.push(new URL(r.url()).pathname));
+  await guest.goto(base + new URL(invitation).pathname);
+  const black = guest.locator("#cells button");
+  await guest.getByText("轮到你了", { exact: true }).waitFor();
+  await page.getByText("会话已就绪", { exact: true }).waitFor();
+  assert.equal(guest.url(), page.url());
+  assert.equal(await page.locator("#cells button:enabled").count(), 0);
+  assert.equal(await page.isVisible("#undo"), false);
+  assert.equal(await page.isVisible("#action"), false);
+  assert.equal(await guest.innerText("#black b"), "我");
+  assert.equal(await guest.innerText("#white b"), "好友的 Agent");
+  await page.click("#back");
+  await page.waitForURL(base + "/");
+  await black.nth(112).click();
+  await guest.getByText("等待发送棋谱", { exact: true }).waitFor();
+  assert.equal((await prompts()).length, before);
+  await page.click("#games a");
+  await guest.locator("#cells .white").waitFor();
+  await page.getByText(/已用 1 \/ 10 次/).waitFor();
+  assert.equal(await page.isVisible("#localAgent"), false);
+  await page.screenshot({ path: "test-results/challenge-host.png", fullPage: true });
+  await guest.screenshot({ path: "test-results/challenge-guest.png", fullPage: true });
+  await guest.reload();
+  await guest.locator("#cells .white").waitFor();
+  assert.equal(await guest.isVisible("#agentInfo"), false);
+  assert.equal(await guest.isVisible("#showChat"), false);
+  assert.equal(await guest.locator("#conversation iframe").count(), 0);
+  assert.ok(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await guest.click("#undo:enabled");
+  await guest.click("#confirmCommand");
+  await page.waitForFunction(() => !document.querySelector("#cells .white"));
+  await writer("other");
+  await black.nth(111).click();
+  await rejected.waitFor();
+  await guest.getByText("等待房主处理", { exact: true }).waitFor();
+  assert.equal(await guest.isVisible("#retryAgent"), false);
+  assert.equal(await page.isVisible("#localAgent"), false);
+  await writer("owner");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.click("#retryAgent:enabled");
+  await guest.locator("#cells .white").waitFor();
+  await page.getByText(/已用 3 \/ 10 次/).waitFor();
+  assert.equal((await prompts()).length, before + 3);
+  await writer("other");
+  await guest.locator("#cells button:enabled").first().click();
+  for (let used = 4; used <= 9; used++) {
+    await page.getByText("发送授权 · 已用 " + used + " / 10 次").waitFor();
+    await rejected.waitFor();
+    if (used === 9) await writer("owner");
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.click("#retryAgent:enabled");
+  }
+  await guest.locator("#cells .white").nth(1).waitFor();
+  await guest.locator("#cells button:enabled").first().click();
+  await page.getByText(/次数已用完/).waitFor();
+  await guest.getByText("等待房主处理", { exact: true }).waitFor();
+  assert.equal((await prompts()).length, before + 10);
+  assert.equal(await page.isVisible("#retryAgent"), false);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.click("#extendAgent:enabled");
+  await guest.locator("#cells .white").nth(2).waitFor();
+  await page.getByText(/已用 11 \/ 20 次/).waitFor();
+  const challenged = (await prompts()).slice(before);
+  assert.equal(challenged.length, 11);
+  assert.ok(challenged.every((item) => item.marked && item.mode !== "skill"));
+  assert.ok(challenged.some((item) => item.mode === "compact"));
+  console.log("普通挑战遇到已加载手册，完整、精简、重发棋谱均通过手册校验");
+  await page.click("#diagnostic");
+  const downloadHost = page.waitForEvent("download");
+  await page.click("#export");
+  const reportHost = await downloadHost;
+  const hostText = readFileSync(await reportHost.path(), "utf8");
+  await reportHost.delete();
+  assert.doesNotMatch(hostText, /"request"|"opponent"|turns\/|bucket put|did:bns:|jarvis\.zone|inv-bob/);
+  const hostLog = JSON.parse(hostText);
+  assert.equal(hostLog.seat, "host");
+  assert.deepEqual(hostLog.agent.sends, { used: 11, limit: 20 });
+  await page.click("#telemetry .close");
+  await guest.click("#diagnostic");
+  const downloadGuest = guest.waitForEvent("download");
+  await guest.click("#export");
+  const reportGuest = await downloadGuest;
+  const guestText = readFileSync(await reportGuest.path(), "utf8");
+  await reportGuest.delete();
+  assert.doesNotMatch(guestText, /"request"|"opponent"|"agent":|turns\/|bucket put|did:bns:|jarvis\.zone|inv-bob/);
+  const comparison = compare(hostLog, JSON.parse(guestText));
+  assert.equal(comparison.matched, 8);
+  assert.equal(comparison.unmatched, 0);
+  assert.ok(comparison.rows.some((row) =>
+    row["提交方 · 发送 → 接收"].startsWith("白 · Agent 回传") && row["领取至回传"] !== "—"
+  ));
+  await guest.click("#telemetry .close");
+  await page.click("#endGame:enabled");
+  await page.click("#confirmCommand");
+  await guest.getByText("对局已结束", { exact: true }).waitFor();
+  assert.equal(await guest.innerText("#action"), "返回首页");
+  assert.equal(await page.innerText("#action"), "返回首页");
+  await guest.click("#action");
+  await guest.getByText("暂无进行中的对局").waitFor();
+  assert.equal(visits.some((p) => /\/embed\/|\/agents?$/.test(p)), false);
+  assert.equal((await (await fetch(base + "/test-status")).json()).failed, false);
+  console.log("定向挑战 · 房主 HTTP 与好友移动端 WS，离开恢复、悔棋、错误暂停、重发、限额追加、记录隔离、双端配对与停局通过");
   assert.deepEqual(errors, []);
   console.log(
     "Agent 落子后延迟回复、黑棋先下且只发送一次、上一局回复延迟时保留会话开新局、离局释放通过",
@@ -332,7 +480,7 @@ try {
   );
 } catch (error) {
   console.error(errors);
-  for (const page of browser?.contexts()[0]?.pages() ?? []) {
+  for (const page of browser?.contexts().flatMap((c) => c.pages()) ?? []) {
     console.error((await page.locator("body").innerText()).slice(-550));
   }
   throw error;

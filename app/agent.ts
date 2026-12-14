@@ -35,6 +35,7 @@ export type AgentResult = {
 };
 export type AgentGame = {
   opponent: Opponent;
+  challenge?: { did: string; limit: number; used: number };
   skill?: string;
   waitMs: number;
   sequence: number;
@@ -197,11 +198,14 @@ export async function discover(
   }
 }
 
+function manualBucketOwner(bucketId: string) {
+  return /^user\/gomoku\.lurenpluto\.bns\.did\/([A-Za-z0-9_-]{1,64})\/moves$/.exec(
+    bucketId,
+  )?.[1];
+}
+
 export function skillOwner(bucketId: string) {
-  const owner =
-    /^user\/gomoku\.lurenpluto\.bns\.did\/([A-Za-z0-9_-]{1,64})\/moves$/.exec(
-      bucketId,
-    )?.[1];
+  const owner = manualBucketOwner(bucketId);
   if (!owner) throw new Problem(400, "对战手册与当前应用或用户名不匹配");
   return owner;
 }
@@ -279,34 +283,20 @@ export function instruction(
   const { request, attempt } = room.agent!.pending!;
   const last = room.agent!.results.at(-1);
   const { choices } = shortlist(room.moves);
-  if (usesSkill(room)) {
-    const owner = skillOwner(bucketId);
-    const header = "松间五子棋 / gomoku / " + room.id.slice(0, 8) + " / 第 " +
-      (room.moves.length + 1) +
-      " 手。按当前对话中的 gomoku 手册执行。缺手册仅回复缺失，勿写入。";
-    return {
-      prompt: header + "\n" +
-        JSON.stringify({
-          moves: room.moves,
-          choices,
-          request,
-          revision: room.revision,
-          owner,
-        }),
-      promptMode: "skill",
-    };
+  const skill = usesSkill(room);
+  const owner = skill ? skillOwner(bucketId) : manualBucketOwner(bucketId);
+  if (owner && owner !== room.host) {
+    throw new Problem(400, "落子桶和房主账号不匹配");
   }
+  const id = room.id.slice(0, 8);
+  const header = owner ? `松间五子棋 / gomoku / ${id} / 第` : `松间五子棋 · 局 ${id} · 第`;
   const lines = [
-    "松间五子棋 · 局 " + room.id.slice(0, 8) + " · 第 " +
-    (room.moves.length + 1) +
-    " 手，执白选点并提交。",
-    JSON.stringify({
-      moves: room.moves,
-      choices,
-      request,
-      revision: room.revision,
-    }),
+    header + " " + (room.moves.length + 1) + (skill
+      ? " 手。按当前对话中的 gomoku 手册执行。缺手册仅回复缺失，勿写入。"
+      : " 手，执白选点并提交。"),
+    JSON.stringify({ moves: room.moves, choices, request, revision: room.revision, owner }),
   ];
+  if (skill) return { prompt: lines.join("\n"), promptMode: "skill" };
   const afterUndo = room.rules.undos.at(-1)?.revision === room.revision - 1;
   if (
     attempt === 1 && !afterUndo && last?.source === "agent" &&
@@ -317,8 +307,11 @@ export function instruction(
   const target = bucket.bucketObjUrl(bucketId, turnKey(request));
   lines.push(
     "以下约定只用于本局，后续同局消息沿用。15×15 黑先，黑白交替，五连或长连获胜。左上角为 0，逐行编号到 224。每手以最新完整棋谱 moves 为准，忽略其他局。",
-    "从本手 choices 选一个整数作为 point。用工具在工作目录写入以本手 request 命名的 .json 文件，仅含 request、revision 和 point，前两项原样复制。",
-    "本手执行下方命令一次。后续每手都将对象路径和文件名中的两处 UUID 换成新 request，再提交一次。",
+    "从本手 choices 选一个整数作为 point。用工具在工作目录新建以本手 request 命名的 .json 文件。request、revision 原样复制。",
+    owner
+      ? "本对话已加载 gomoku 手册时按手册写四项，含手册约定的 skill。未加载时只写 request、revision 和 point。owner 只用于定位桶。"
+      : "文件只写 request、revision 和 point。",
+    "本手只提交一次。下方是本手命令，后续每手将对象路径和文件名中的两处 UUID 换成新 request。",
     "buckyos bucket put " + target + " " + request +
       ".json --content-type application/json --if-absent",
     "成功后简短告诉我落点和棋招。若工具或权限不可用，请说明原因，不要更改权限或尝试其他写入方式。",
@@ -333,11 +326,11 @@ export function validateMove(value: unknown, room: Room) {
     revision: number;
     skill?: string;
   };
-  const skill = usesSkill(room);
-  if (skill && move?.skill !== skillMarker) throw new InvalidReply("skill");
+  const marked = move?.skill === skillMarker;
+  if (usesSkill(room) && !marked) throw new InvalidReply("skill");
   if (
     !move || typeof move !== "object" ||
-    Object.keys(move).length !== (skill ? 4 : 3) ||
+    Object.keys(move).length !== (marked ? 4 : 3) ||
     move.request !== room.agent?.pending?.request ||
     move.revision !== room.revision ||
     !Number.isInteger(move.point) ||

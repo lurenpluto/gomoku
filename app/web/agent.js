@@ -54,7 +54,7 @@ export function setupAgent(api, accept, render, log) {
       return;
     }
   }
-  const rulesKey = () => "gomoku.rules.v1." + state.id;
+  const rulesKey = () => "gomoku.rules.v2." + state.id;
   function remember(sent) {
     lastSent = sent;
     try {
@@ -76,11 +76,11 @@ export function setupAgent(api, accept, render, log) {
     const item = chosen();
     if (!item || state) return;
     const note = $("agentNote");
-    const consent = "将用你的身份发送棋谱，可能消耗 AI 额度。";
+    const consent = "以你的身份发送棋谱，可能消耗 AI 额度。";
     if (rules.value !== "skill") {
       status = undefined;
       note.textContent = consent +
-        "首手附规则。对话保留在消息中心，不读写长期记忆。";
+        "首手附规则，兼容已加载的 Gomoku 手册。对话保留在消息中心，不读写长期记忆。";
       return render();
     }
     status = "checking";
@@ -175,7 +175,10 @@ export function setupAgent(api, accept, render, log) {
       { kind: "agent", event: code },
     );
   }
-  function turnStatus({ pending, results, waitMs }) {
+  function turnStatus({ pending, results, waitMs, challenge }) {
+    if (pending && !pending.sent && challenge && challenge.used >= challenge.limit) {
+      return "次数已用完，请追加授权或结束对局";
+    }
     if (pending?.error) return errors[pending.error] + "，棋局已暂停";
     if (failure) return failure;
     if (pending?.sent) {
@@ -192,11 +195,12 @@ export function setupAgent(api, accept, render, log) {
     }
     if (settling) {
       return "白棋已落子，Agent 仍在处理对话" +
-        (state.winner ? "" : "。你可以继续下棋");
+        (state.winner || challenge ? "" : "。你可以继续下棋");
     }
     const last = results.at(-1);
     if (!last) {
       if (state.winner) return "本局已结束";
+      if (challenge) return "等待黑棋先手";
       return mode === "running"
         ? "上轮对话仍在处理，你可以先落黑棋"
         : "你先落黑棋，每手自动发送棋谱";
@@ -206,7 +210,16 @@ export function setupAgent(api, accept, render, log) {
   }
   function update() {
     if (!state?.agent) return;
-    const { pending } = state.agent;
+    const { pending, challenge: quota } = state.agent;
+    const exhausted = quota && quota.used >= quota.limit;
+    $("challengeUsage").hidden = !quota;
+    if (quota) {
+      $("challengeUsage").textContent = `发送授权 · 已用 ${quota.used} / ${quota.limit} 次`;
+    }
+    $("localAgent").hidden = !!quota;
+    $("extendAgent").hidden = !exhausted;
+    $("extendAgent").disabled = !online || busy;
+    $("retryAgent").hidden = !!exhausted;
     $("chatStatus").textContent = failure ||
       (ready ? turnLabels[mode] || "正在同步会话状态…" : "正在连接系统会话…");
     const paused = pending?.error;
@@ -214,12 +227,12 @@ export function setupAgent(api, accept, render, log) {
     $("localAgent").disabled = !online || busy;
     $("retryAgent").disabled = !online || busy || !ready || mode !== "idle";
     $("retryAgent").textContent = pending?.sent ? "补全规则重发" : "发送棋谱";
-    $("agentInfo").classList.toggle("warning", !!(paused || failure));
+    $("agentInfo").classList.toggle("warning", !!(paused || failure || exhausted));
     $("agentStatus").textContent = (state.agent.skill ? "Skill · " : "") +
       turnStatus(state.agent);
     if (
       online && ready && mode === "idle" && !busy && pending && !pending.sent &&
-      attempted !== pending.request
+      !exhausted && attempted !== pending.request
     ) {
       void act("claim");
     }
@@ -236,7 +249,7 @@ export function setupAgent(api, accept, render, log) {
         lastSent.revision === revision - 2
       ? lastSent.attempt
       : undefined;
-    attempted = turn.request;
+    attempted = op === "extend" ? undefined : turn.request;
     busy = true;
     update();
     try {
@@ -245,6 +258,7 @@ export function setupAgent(api, accept, render, log) {
         revision,
         request: turn.request,
         previousAttempt,
+        previousLimit: op === "extend" ? state.agent.challenge.limit : undefined,
       });
       if (!current()) return;
       accept(result);
@@ -280,7 +294,7 @@ export function setupAgent(api, accept, render, log) {
       );
     } catch {
       if (current() && revision === state.revision) {
-        failure = "未确认发送结果，请先查看会话再决定是否重试";
+        failure = op === "extend" ? "未确认追加授权，请检查剩余次数" : "未确认发送结果，请先查看会话再决定是否重试";
         event("request_failed");
         try {
           const snapshot = await api("/api/rooms/" + id);
@@ -296,6 +310,11 @@ export function setupAgent(api, accept, render, log) {
       }
     }
   }
+  $("extendAgent").onclick = () => {
+    if (confirm("为本局追加 10 次发送授权？未发送的棋谱会在会话就绪后自动发送，可能消耗你的 AI 额度。")) {
+      void act("extend");
+    }
+  };
   $("retryAgent").onclick = () => {
     if (!state.agent.pending?.sent) return act("claim");
     if (
@@ -321,6 +340,7 @@ export function setupAgent(api, accept, render, log) {
     failure = "";
     const frame = document.createElement("iframe");
     frame.title = "BuckyOS Agent 对话";
+    frame.allow = "clipboard-write " + new URL(origin).origin;
     $("conversation").replaceChildren(frame);
     let sessionId;
     chat = null;
@@ -414,6 +434,7 @@ export function setupAgent(api, accept, render, log) {
     selected,
     reset(next) {
       const reuse = ready && state?.winner && next?.agent &&
+        !state.challenge && !next.challenge &&
         !next.moves.length &&
         state.agent?.opponent.id === next.agent.opponent.id &&
         state.agent.opponent.did === next.agent.opponent.did;
@@ -435,7 +456,8 @@ export function setupAgent(api, accept, render, log) {
       chat = mode = undefined;
       ready = false;
       $("conversation").replaceChildren();
-      $("agentInfo").hidden = true;
+      $("showChat").hidden = $("agentInfo").hidden = true;
+      $("challengeUsage").textContent = "";
       expand(false);
     },
     options: () => ({
@@ -464,8 +486,10 @@ export function setupAgent(api, accept, render, log) {
       }
       state = next;
       online = connected;
-      $("showChat").hidden = $("agentInfo").hidden = !state?.agent;
-      if (!state?.agent) return;
+      const active = !!state?.agent && !state.waiting &&
+        (!state.challenge || !state.winner || session === state.id);
+      $("showChat").hidden = $("agentInfo").hidden = !active;
+      if (!active) return;
       if (session !== state.id) {
         session = state.id;
         origin = location.protocol + "//" + zone;

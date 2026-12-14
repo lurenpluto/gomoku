@@ -48,6 +48,21 @@ const entry = {
   install: { state: "ready" },
   permission_mode: "read_write",
 };
+let share, returnPath;
+async function shareCallback(operation) {
+  const response = await game.fetch(new Request(
+    "http://127.0.0.1/sdk/appservice/resource-share/callback",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...share, operation, did: "did:bns:bob" }),
+    },
+  ));
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(result.ok, true);
+  return result;
+}
 let fault, wrongWriter = false, skillState = "missing";
 const manual = Deno.readTextFileSync("skill/skills/cmd_skills/gomoku/SKILL.md");
 globalThis.fetch = async (input, init) => {
@@ -89,6 +104,18 @@ globalThis.fetch = async (input, init) => {
     if (method === "verify_token") return ok(params.session_token.startsWith("test."));
     assert.equal(sys[1], token);
     if (url === origin + "/kapi/control-panel") {
+      if (method === "resource.share.issue") {
+        assert.deepEqual(params.audience, { kind: "directed", did: "did:bns:bob" });
+        const { callback_secret, resource_id } = params;
+        returnPath = params.return_path;
+        assert.equal(returnPath, "/room/" + params.request_id);
+        assert.equal(resource_id, "challenge-did-" + params.request_id);
+        share = { callback_secret, resource_id, invite_id: "inv-bob" };
+        const info = await shareCallback("inspect");
+        assert.match(info.title, /挑战好友/);
+        assert.deepEqual(info.methods, { did_login: true, oauth: false, password: false });
+        return ok({ invite_id: share.invite_id, url: "https://zone.invalid/sso/share/inv-bob" });
+      }
       if (method === "user.main_agent.get") return ok({ agent_id: agent });
       assert.equal(method, "agent.list");
       return ok({
@@ -138,23 +165,20 @@ let rule;
 async function submit(text) {
   const lines = text.split("\n");
   const { moves, choices, request, revision } = JSON.parse(lines[1]);
-  const skill = text.startsWith("松间五子棋 / gomoku / ");
-  const game = skill
-    ? /^松间五子棋 \/ gomoku \/ ([a-f0-9]{8}) \/ 第 (\d+) 手/.exec(lines[0])
-    : /^松间五子棋 · 局 ([a-f0-9]{8}) · 第 (\d+) 手/.exec(lines[0]);
+  const skill = lines[0].includes("按当前对话中的 gomoku 手册执行");
+  const game = /^松间五子棋 \/ gomoku \/ ([a-f0-9]{8}) \/ 第 (\d+) 手/.exec(lines[0]);
   assert.ok(game);
+  assert.equal(JSON.parse(lines[1]).owner, owner);
+  assert.doesNotMatch(text, /pine-1/);
   assert.equal(Number(game[2]), moves.length + 1);
   assert.ok(Number.isInteger(revision) && revision >= moves.length + 1);
   const command = lines.find((line) => line.startsWith("buckyos bucket put "));
   let marker;
   if (skill) {
     assert.equal(lines.length, 2);
-    assert.equal(JSON.parse(lines[1]).owner, owner);
-    assert.doesNotMatch(text, /pine-1|bucket|15×15|--if-absent/);
-    const template = manual.split("\n").find((line) => line.startsWith("buckyos bucket put "));
-    rule = { game: game[1], command: template.replace("OWNER", owner), request: "REQUEST" };
-    if (skillState === "active") marker = JSON.parse(manual.match(/固定为 `("[^"]+")`/)[1]);
+    assert.doesNotMatch(text, /bucket|15×15|--if-absent/);
   } else if (command) {
+    assert.match(text, /未加载时只写/);
     assert.match(text, /15×15/);
     assert.match(text, /两处 UUID/);
     rule = { game: game[1], command, request };
@@ -162,6 +186,11 @@ async function submit(text) {
     assert.equal(lines.length, 2);
     assert.equal(rule?.game, game[1]);
     assert.doesNotMatch(text, /15×15|bucket|\.json/);
+  }
+  if (skill || skillState === "active") {
+    const template = manual.split("\n").find((line) => line.startsWith("buckyos bucket put "));
+    rule = { game: game[1], command: template.replace("OWNER", owner), request: "REQUEST" };
+    if (skillState === "active") marker = JSON.parse(manual.match(/固定为 `("[^"]+")`/)[1]);
   }
   const key = "turns/" + request + ".json",
     file = request + ".json",
@@ -175,6 +204,7 @@ async function submit(text) {
     game: game[1],
     mode: skill ? "skill" : command ? "full" : "compact",
     chars: Array.from(text).length,
+    marked: !!marker,
   });
   assert.ok(!data.has(key), "重复提交棋谱");
   const point = choices[0];
@@ -208,7 +238,7 @@ kernel.bucketReader = (bucketId, signal) => {
 };
 const hostPage =
   `<!doctype html><meta charset="utf-8"><style>body{background:#102725;color:#fff;font:14px system-ui}</style>
-<body>模拟 Jarvis<button id="change">更换会话</button><script type="module">
+<body>模拟 Jarvis<button id="change">更换会话</button><button id="message-copy">复制</button><script type="module">
 import {ConversationEmbedHost} from "/frame/app-frame.mjs";
 let session;
 const host=new ConversationEmbedHost({
@@ -236,9 +266,22 @@ function change(id) {
   host.state({status:"ready",sessionId:id});
 }
 document.querySelector("#change").onclick=()=>change("trial-session-b");
+document.querySelector("#message-copy").onclick=async event=>{
+  const button=event.currentTarget;
+  try{
+    await navigator.clipboard.writeText("Gomoku browser test");
+    button.dataset.result="copied";
+  }catch(error){button.dataset.result=error.name;}
+};
 </script>`;
 const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
   const path = new URL(req.url).pathname;
+  if (path === "/sso/share/inv-bob" && share) {
+    await shareCallback("prepare");
+    await shareCallback("commit");
+    await shareCallback("resume");
+    return Response.redirect(new URL(returnPath, req.url));
+  }
   if (path === "/test-skill" && req.method === "POST") {
     skillState = await req.text();
     return new Response("ok");

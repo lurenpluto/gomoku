@@ -118,6 +118,24 @@
             </div>
             <input id="invite" readonly aria-label="邀请链接" hidden>
             <div id="agentSetup" hidden>
+              <label for="agentMode">黑方棋手</label>
+              <select id="agentMode">
+                <option value="self">我自己</option>
+                <option value="challenge">邀请好友挑战 · 实验</option>
+              </select>
+              <div id="challengeSetup" hidden>
+                <label for="challengerDid">好友 DID</label>
+                <input id="challengerDid" maxlength="256" placeholder="did:bns:好友名称"
+                  autocomplete="off" spellcheck="false">
+                <label for="sendLimit">发送上限</label>
+                <select id="sendLimit">
+                  <option value="10">10 次</option>
+                  <option value="30" selected>30 次</option>
+                  <option value="60">60 次</option>
+                  <option value="120">120 次</option>
+                </select>
+                <p>请保持本页在线，好友落子后自动发送。每次领取棋谱计一次，含重发，悔棋不退。次数不限制实际费用。</p>
+              </div>
               <label for="agentSelect">白方棋手</label>
               <select id="agentSelect"></select>
               <button id="reloadAgents" aria-label="刷新 Agent 列表"><svg><use href="#restart"/></svg></button>
@@ -135,10 +153,13 @@
               </select>
               <p id="agentNote" role="status"></p>
             </div>
+            <p id="challengeInfo" role="status" hidden></p>
             <div id="agentInfo" hidden>
+              <p id="challengeUsage" hidden></p>
               <p id="agentStatus" role="status"></p>
               <div id="agentControls" hidden>
                 <button id="retryAgent">重新发送</button>
+                <button id="extendAgent" hidden>追加 10 次授权</button>
                 <button id="localAgent">本地代下一手</button>
               </div>
             </div>
@@ -201,8 +222,9 @@
         aria-label="关闭"><svg><use href="#close"/></svg></button>
       <h2>对弈规则</h2>
       <ol>
-        <li>房主执黑，好友、系统 AI 或 Agent 执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
-        <li>Agent 对战每手发送完整棋谱，默认首手附规则和回传命令。选用 Gomoku Skill 时需先安装手册并加入棋手的 UI 集合。旧对话可能尚未加载手册。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发或仅本手由本地代下。</li>
+        <li>双方在 15 × 15 的棋盘交叉点上轮流落子，黑棋先手。通常由房主执黑，好友、系统 AI 或 Agent 执白。</li>
+        <li>选择「我的 Agent → 黑方棋手 → 邀请好友挑战」，指定好友的 DID。好友执黑，你的 Agent 执白。你可以观战、追加发送次数或结束对局。请保持棋局页面在线，离开后新棋谱会等你回来再发送。好友看不到你的对话。挑战局不支持本地代下。</li>
+        <li>Agent 对战每手发送完整棋谱，默认首手附规则和回传命令。选用 Gomoku Skill 时需先安装手册并加入棋手的 UI 集合。旧对话可能尚未加载手册。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发。自己执黑时也可以请本地棋手代下一手。</li>
         <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过等待上限时由本地棋手接管该手。点「AI 详情」查看选点和用量。</li>
         <li>双方入座后开始计时，离开棋盘期间继续计时。只记录已完成的落子，没有超时判负。</li>
         <li>房主开局前可在设置里选择每人悔棋 1–3 次。悔棋退回到你上一次落子前，对方随后的一手也会撤回。次数各自计算，终局后不能悔棋。</li>

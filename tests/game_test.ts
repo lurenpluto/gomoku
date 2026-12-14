@@ -82,58 +82,60 @@ Deno.test("SQLite 重开恢复、跨实例隔离、过期", async () => {
   }
 });
 
-Deno.test("v2 规则、棋谱与计时只导入 v3 一次，旧库原样保留", async () => {
-  const dir = await Deno.makeTempDir();
-  const file = dir + "/games.sqlite";
-  try {
-    const old = new DatabaseSync(file + ".v2.sqlite");
-    const room = run([10, 11, 12]);
-    old.exec(
-      "CREATE TABLE rooms(instance TEXT,id TEXT,expires INTEGER,data TEXT); CREATE TABLE history(instance TEXT,id TEXT,expires INTEGER,ply INTEGER,arrived INTEGER,started INTEGER,wait_ms INTEGER,decision TEXT,late TEXT); PRAGMA user_version=2",
-    );
-    old.prepare("INSERT INTO rooms VALUES(?,?,?,?)").run(
-      "s",
-      room.id,
-      room.expires,
-      JSON.stringify(room),
-    );
-    for (let i = 0; i <= 3; i++) {
-      old.prepare("INSERT INTO history VALUES(?,?,?,?,?,?,NULL,NULL,NULL)").run(
+for (const version of [2, 3]) {
+  Deno.test(`v${version} 规则、棋谱与计时只导入 v4 一次，旧库原样保留`, async () => {
+    const dir = await Deno.makeTempDir();
+    const file = dir + "/games.sqlite";
+    try {
+      const old = new DatabaseSync(file + `.v${version}.sqlite`);
+      const room = run([10, 11, 12]);
+      old.exec(
+        "CREATE TABLE rooms(instance TEXT,id TEXT,expires INTEGER,data TEXT); CREATE TABLE history(instance TEXT,id TEXT,expires INTEGER,ply INTEGER,arrived INTEGER,started INTEGER,wait_ms INTEGER,decision TEXT,late TEXT); PRAGMA user_version=" + version,
+      );
+      old.prepare("INSERT INTO rooms VALUES(?,?,?,?)").run(
         "s",
         room.id,
         room.expires,
-        i,
-        i * 1200,
-        i * 1200,
+        JSON.stringify(room),
       );
-    }
-    old.close();
-    let db = new Rooms(file, "s");
-    try {
-      const game = db.get(room.id);
-      assert.deepEqual(game, JSON.parse(JSON.stringify(room)));
-      assert.deepEqual(db.state(game, a).clock.times, [1200, 1200, 1200]);
-      play(game, b, { type: "undo", revision: 4 });
-      db.put(game);
+      for (let i = 0; i <= 3; i++) {
+        old.prepare("INSERT INTO history VALUES(?,?,?,?,?,?,NULL,NULL,NULL)").run(
+          "s",
+          room.id,
+          room.expires,
+          i,
+          i * 1200,
+          i * 1200,
+        );
+      }
+      old.close();
+      let db = new Rooms(file, "s");
+      try {
+        const game = db.get(room.id);
+        assert.deepEqual(game, JSON.parse(JSON.stringify(room)));
+        assert.deepEqual(db.state(game, a).clock.times, [1200, 1200, 1200]);
+        play(game, b, { type: "undo", revision: 4 });
+        db.put(game);
+      } finally {
+        db.close();
+      }
+      db = new Rooms(file, "s");
+      try {
+        assert.deepEqual(db.get(room.id).moves, [10]);
+      } finally {
+        db.close();
+      }
+      const original = new DatabaseSync(file + `.v${version}.sqlite`, { readOnly: true });
+      assert.equal(
+        original.prepare("SELECT data FROM rooms").get()!.data,
+        JSON.stringify(room),
+      );
+      original.close();
     } finally {
-      db.close();
+      await Deno.remove(dir, { recursive: true });
     }
-    db = new Rooms(file, "s");
-    try {
-      assert.deepEqual(db.get(room.id).moves, [10]);
-    } finally {
-      db.close();
-    }
-    const original = new DatabaseSync(file + ".v2.sqlite", { readOnly: true });
-    assert.equal(
-      original.prepare("SELECT data FROM rooms").get()!.data,
-      JSON.stringify(room),
-    );
-    original.close();
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-});
+  });
+}
 
 Deno.test("入座前不计时，双方逐手用时相同，重开与认输保留记录，旧局不补造时间", async () => {
   const dir = await Deno.makeTempDir({ dir: "/tmp" });
@@ -349,6 +351,7 @@ Deno.test("模拟 Verify Hub 和 Control Panel，含四种回调、重放、邀�
       assert.deepEqual(q.audience, { kind: "directed", did: "did:bns:bob" });
       const inspect = await callback("inspect");
       assert.equal(inspect.sharer, "alice");
+      assert.deepEqual(inspect.methods, { did_login: true, oauth: true, password: true });
       return {
         invite_id: share,
         url: "https://test.invalid/sso/share/" + share,

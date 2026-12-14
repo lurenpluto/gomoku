@@ -12,6 +12,7 @@ export class Problem extends Error {
 }
 
 export type Color = "black" | "white";
+export type Seat = Color | "host";
 export type Actor = {
   id: string;
   owner: boolean;
@@ -40,7 +41,8 @@ function remaining(room: Room, color: Color) {
     room.rules.undos.filter((u) => u.color === color).length;
 }
 
-function undoCount(room: Room, color: Color) {
+function undoCount(room: Room, color: Seat) {
+  if (color === "host") return 0;
   const n = room.moves.length;
   const count = (n % 2 ? "black" : "white") === color ? 1 : 2;
   return !room.winner && room.guest && n >= count && remaining(room, color) > 0
@@ -98,22 +100,33 @@ export function isComputer(room: Room) {
   return room.guest === computer.id;
 }
 
-function occupiedSeat(room: Room, player: Actor): Color | undefined {
-  if (player.owner && room.host === player.id) return "black";
+function occupiedSeat(room: Room, player: Actor): Seat | undefined {
+  const challenge = room.agent?.challenge;
+  if (player.owner && room.host === player.id) return challenge ? "host" : "black";
   if (isComputer(room)) return player === computer ? "white" : undefined;
-  if (room.agent) return player === agentSeat ? "white" : undefined;
+  if (room.agent) {
+    if (player === agentSeat) return "white";
+    if (
+      challenge && !player.owner && room.share && room.share === player.share &&
+      player.id === challenge.did && room.guest === player.id
+    ) return "black";
+    return;
+  }
   if (
     room.guest === player.id &&
     (room.share ? room.share === player.share : !player.share)
   ) return "white";
 }
-export function seat(room: Room, player: Actor): Color {
+export function seat(room: Room, player: Actor): Seat {
   const color = occupiedSeat(room, player);
   if (!color) throw new Problem(403, "请从有效的邀请链接进入棋局");
   return color;
 }
 export function join(room: Room, id: string) {
   if (room.winner === "ended") throw new Problem(409, "本局已结束");
+  if (room.agent?.challenge && room.agent.challenge.did !== id) {
+    throw new Problem(403, "仅限受邀棋手入座");
+  }
   if (id === room.host) throw new Problem(403, "请使用另一个账号接受邀请");
   if (room.guest && room.guest !== id) throw new Problem(409, "已有好友入座");
   if (room.guest) return false;
@@ -121,6 +134,18 @@ export function join(room: Room, id: string) {
   room.pending = [];
   room.revision++;
   return true;
+}
+
+function challengeState(room: Room) {
+  const agent = room.agent;
+  if (!agent?.challenge) return;
+  const { pending, sequence, challenge } = agent;
+  const phase = !pending ? "idle"
+    : pending.error ? "paused"
+    : pending.sent ? "thinking"
+    : challenge.used >= challenge.limit ? "paused"
+    : "queued";
+  return { phase, sequence };
 }
 
 export function view(room: Room, player: Actor) {
@@ -150,8 +175,9 @@ export function view(room: Room, player: Actor) {
     waiting,
     turn,
     ...(isComputer(room) && { ai: true }),
-    ...(room.agent && { agent: room.agent }),
-    invitation: waiting && me === "black" ? room.invitation : undefined,
+    ...(room.agent && player.owner && { agent: room.agent }),
+    ...(room.agent?.challenge && { challenge: challengeState(room) }),
+    invitation: waiting && player.owner ? room.invitation : undefined,
   };
 }
 
@@ -195,13 +221,24 @@ export function play(room: Room, player: Actor, input: Command) {
   if (input?.revision !== room.revision) {
     throw new Problem(409, "棋局已更新，请重新确认");
   }
+  if (me === "host" && input.type !== "end") {
+    throw new Problem(403, "房主只管理挑战，不能替棋手操作");
+  }
+  if (room.agent?.challenge && player !== agentSeat) {
+    const allowed = input.type === "move" ? ["type", "revision", "point"] : ["type", "revision"];
+    if (Object.keys(input).some((key) => !allowed.includes(key))) {
+      throw new Problem(400, "挑战局只接受棋局操作");
+    }
+  }
   if (input.type === "end") {
     room.winner = "ended";
     room.invitation = "";
     room.pending = [];
   } else if (input.type === "undo") {
     const count = undoCount(room, me);
-    if (!count) throw new Problem(409, "没有可撤回的落子或悔棋次数已用完");
+    if (!count || me === "host") {
+      throw new Problem(409, "没有可撤回的落子或悔棋次数已用完");
+    }
     room.moves.length -= count;
     room.rules.undos.push({
       color: me,
@@ -254,7 +291,7 @@ function importGames(
           instance,
           id,
           expires,
-          version === 2
+          version >= 2
             ? data
             : JSON.stringify({ ...JSON.parse(String(data)), rules: rules() }),
         );
@@ -289,7 +326,7 @@ export class Rooms {
   private db: DatabaseSync;
   constructor(path: string, private instance: string) {
     this.db = new DatabaseSync(
-      path === ":memory:" ? path : path + ".v3.sqlite",
+      path === ":memory:" ? path : path + ".v4.sqlite",
     );
     const version = this.db.prepare("PRAGMA user_version").get()!.user_version;
     if (version === 0) {
@@ -303,23 +340,24 @@ export class Rooms {
         ply INTEGER NOT NULL, arrived INTEGER NOT NULL, started INTEGER NOT NULL,
         wait_ms INTEGER, decision TEXT, late TEXT, PRIMARY KEY(instance,id,ply))`);
         if (path !== ":memory:") {
-          const v2 = path + ".v2.sqlite";
-          if (existsSync(v2)) {
-            importGames(this.db, v2, "rooms", 2);
-            importGames(this.db, v2, "history", 2);
+          const previous = existsSync(path + ".v3.sqlite") ? 3 : 2;
+          const from = path + ".v" + previous + ".sqlite";
+          if (existsSync(from)) {
+            importGames(this.db, from, "rooms", previous);
+            importGames(this.db, from, "history", previous);
           } else {
             importGames(this.db, path, "rooms");
             importGames(this.db, path + ".agents.sqlite", "rooms");
             importGames(this.db, path + ".turns.sqlite", "history");
           }
         }
-        this.db.exec("PRAGMA user_version=3; COMMIT");
+        this.db.exec("PRAGMA user_version=4; COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
         this.db.close();
         throw error;
       }
-    } else if (version !== 3) {
+    } else if (version !== 4) {
       this.db.close();
       throw Error("不支持的棋局数据版本");
     }
@@ -363,7 +401,8 @@ export class Rooms {
         revision: room.revision,
         expires,
         ...(isComputer(room) && { ai: true }),
-        ...(room.agent && { agent: room.agent.opponent.name }),
+        ...(room.agent && player.owner && { agent: room.agent.opponent.name }),
+        ...(room.agent?.challenge && { challenge: challengeState(room) }),
       });
     }
     return games.sort((a, b) =>
