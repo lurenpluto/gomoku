@@ -19,8 +19,12 @@ import { catalog, modelInfo } from "./models.ts";
 import {
   type AgentResult,
   beginTurn,
+  discover,
   instruction,
   listAgents,
+  skillOwner,
+  skillVersion,
+  usesSkill,
 } from "./agent.ts";
 import { watchMoves } from "./agent-watch.ts";
 import type { Notifications } from "./kernel.ts";
@@ -303,6 +307,7 @@ export function makeApp(options: Options) {
       elapsedMs: Math.max(0, Date.now() - turn.started),
       deliveryMs: turn.sent ? Math.max(0, Date.now() - turn.sent) : undefined,
       reason: turn.error,
+      ...(usesSkill(room) && via !== "takeover" && { skill: skillVersion }),
     };
     return command(
       room.id,
@@ -517,7 +522,22 @@ export function makeApp(options: Options) {
       if (!platform || !identity.owner) {
         throw new Problem(403, "仅对安装账号开放");
       }
-      if (agents) return reply({ agents: await listAgents(bridge) });
+      if (agents) {
+        const list = await listAgents(bridge);
+        const target = url.searchParams.get("skill");
+        if (target === null) return reply({ agents: list });
+        const selected = list.find((item) =>
+          item.id === target && item.writable
+        );
+        if (!bridge || !selected) {
+          throw new Problem(403, "请选择自己的就绪且可读写的 Agent");
+        }
+        skillOwner(bridge.bucketId);
+        return reply({
+          status: await discover(bridge, selected),
+          version: skillVersion,
+        });
+      }
       if (stats) {
         return reply({
           stats: rooms.stats(identity.id, url.searchParams.get("room")),
@@ -545,6 +565,7 @@ export function makeApp(options: Options) {
         did = "",
         opponent = "friend",
         agentId,
+        skill = false,
         waitMs = 120000,
         undoLimit,
       } = await body(req);
@@ -556,6 +577,7 @@ export function makeApp(options: Options) {
       if (opponent === "agent") {
         if (
           !platform || !bridge || did || typeof agentId !== "string" ||
+          typeof skill !== "boolean" ||
           ![60000, 120000, 300000, 600000].includes(waitMs)
         ) throw new Problem(400, "无效的 Agent 对战参数");
         const selected = (await listAgents(bridge)).find((item) =>
@@ -564,6 +586,7 @@ export function makeApp(options: Options) {
         if (!selected?.writable) {
           throw new Problem(403, "请选择自己的就绪且可读写的 Agent");
         }
+        if (skill) skillOwner(bridge.bucketId);
         const existing = rooms.activeAgents().find((game) =>
           game.host === identity.id && game.agent?.opponent.id === selected.id
         );
@@ -573,7 +596,13 @@ export function makeApp(options: Options) {
             source: "resume",
           });
         }
-        room.agent = { opponent: selected, waitMs, sequence: 0, results: [] };
+        room.agent = {
+          opponent: selected,
+          waitMs,
+          sequence: 0,
+          results: [],
+          ...(skill && { skill: skillVersion }),
+        };
         join(room, agentSeat.id);
         rooms.put(room);
       } else if (opponent === "ai") {

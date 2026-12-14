@@ -14,6 +14,7 @@ const errors = {
   invalid_params: "会话参数无效",
   unavailable: "无法加载会话，请重新连接",
   timeout: "等待落子超时",
+  skill: "未收到匹配的手册标记，可补全规则重发",
   writer: "回传身份与所选棋手不符",
   invalid: "落子文件格式、版本或候选点不符",
   access: "无法访问落子桶，请检查权限",
@@ -24,6 +25,16 @@ const errors = {
 export function setupAgent(api, accept, render, log) {
   const list = $("agentSelect");
   const wait = $("agentWait");
+  const rules = $("agentRules");
+  const skillNotes = {
+    configured: "已加入新对话。旧对话可能未加载，缺失时可补全规则重发。",
+    missing: "未发现 gomoku，请先为该棋手安装对战手册。",
+    disabled: "手册已停用，请先在系统 Skills 页启用。",
+    mismatch: "手册来源或版本不符，需要松间五子棋对战手册 0.1.0。",
+    not_selected: "手册已安装，请先加入该棋手的 UI 对话集合。",
+    unknown: "系统未能确认手册。仅在已为棋手配置时试用，失败可补全规则重发。",
+    checking: "正在核对手册和新对话设置…",
+  };
   const pane = $("chatPane");
   const saved = preference("agentWait");
   if ([...wait.options].some((option) => option.value === saved)) {
@@ -53,14 +64,50 @@ export function setupAgent(api, accept, render, log) {
       return;
     }
   }
-  const selected = () =>
+  let discovery = 0, status;
+  const chosen = () =>
     items.find((item) => item.id === list.value && item.writable);
-  list.onchange = () => render();
+  const selected = () =>
+    rules.value === "skill" && !["configured", "unknown"].includes(status)
+      ? undefined
+      : chosen();
+  async function inspect() {
+    const ticket = ++discovery;
+    const item = chosen();
+    if (!item || state) return;
+    const note = $("agentNote");
+    const consent = "将用你的身份发送棋谱，可能消耗 AI 额度。";
+    if (rules.value !== "skill") {
+      status = undefined;
+      note.textContent = consent +
+        "首手附规则。对话保留在消息中心，不读写长期记忆。";
+      return render();
+    }
+    status = "checking";
+    note.textContent = skillNotes.checking;
+    render();
+    let result;
+    try {
+      result = await api(
+        "/api/rooms/agents?skill=" + encodeURIComponent(item.id),
+      );
+    } catch {
+      result = { status: "unknown" };
+    }
+    if (ticket !== discovery || state) return;
+    status = Object.hasOwn(skillNotes, result?.status)
+      ? result.status
+      : "unknown";
+    note.textContent = skillNotes[status] + (selected() ? consent : "");
+    render();
+  }
+  list.onchange = rules.onchange = inspect;
 
   async function load() {
     if (loading) return;
     loading = true;
     const version = generation;
+    discovery++;
     const previous = list.value;
     items = [];
     list.replaceChildren(new Option("正在读取…", ""));
@@ -87,9 +134,9 @@ export function setupAgent(api, accept, render, log) {
           ? previous
           : first.id;
       } else if (!items.length) list.add(new Option("暂无就绪的棋手", ""));
-      $("agentNote").textContent = first
-        ? "每手以你的身份发送棋谱，首手附规则。可能消耗 AI 额度。对话保留在消息中心，不读写长期记忆。"
-        : "请先在 BuckyOS 创建或启用有读写权限的 Agent，再刷新列表。";
+      if (first) void inspect();
+      else {$("agentNote").textContent =
+          "请先在 BuckyOS 创建或启用有读写权限的 Agent，再刷新列表。";}
     } catch {
       if (version !== generation) return;
       list.replaceChildren(new Option("读取失败", ""));
@@ -168,7 +215,8 @@ export function setupAgent(api, accept, render, log) {
     $("retryAgent").disabled = !online || busy || !ready || mode !== "idle";
     $("retryAgent").textContent = pending?.sent ? "补全规则重发" : "发送棋谱";
     $("agentInfo").classList.toggle("warning", !!(paused || failure));
-    $("agentStatus").textContent = turnStatus(state.agent);
+    $("agentStatus").textContent = (state.agent.skill ? "Skill · " : "") +
+      turnStatus(state.agent);
     if (
       online && ready && mode === "idle" && !busy && pending && !pending.sent &&
       attempted !== pending.request
@@ -215,7 +263,9 @@ export function setupAgent(api, accept, render, log) {
       remember({ chat, revision, attempt: result.state.agent.pending.attempt });
       failure = "";
       const promptChars = Array.from(result.prompt).length;
-      const format = result.promptMode === "compact"
+      const format = result.promptMode === "skill"
+        ? "棋谱（Gomoku Skill）"
+        : result.promptMode === "compact"
         ? "棋谱（沿用规则）"
         : "规则与棋谱";
       log(
@@ -367,6 +417,7 @@ export function setupAgent(api, accept, render, log) {
         !next.moves.length &&
         state.agent?.opponent.id === next.agent.opponent.id &&
         state.agent.opponent.did === next.agent.opponent.did;
+      discovery++;
       busy = loading = online = false;
       attempted = lastSent = settling = undefined;
       failure = "";
@@ -390,6 +441,7 @@ export function setupAgent(api, accept, render, log) {
     options: () => ({
       opponent: "agent",
       agentId: list.value,
+      skill: rules.value === "skill",
       waitMs: Number(wait.value),
     }),
     sync(next, connected, zone) {

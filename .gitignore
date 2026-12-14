@@ -1,5 +1,6 @@
 /app/sdk/
 /dapp_dist/
+/skill/dapp_dist/
 /.local/
 /test-results/
 *.sqlite*

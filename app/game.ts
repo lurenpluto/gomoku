@@ -230,11 +230,16 @@ export function play(room: Room, player: Actor, input: Command) {
   room.revision++;
 }
 
-function importV1(db: DatabaseSync, path: string, table: "rooms" | "history") {
+function importGames(
+  db: DatabaseSync,
+  path: string,
+  table: "rooms" | "history",
+  version = 1,
+) {
   if (!existsSync(path)) return;
   const old = new DatabaseSync(path, { readOnly: true });
   try {
-    if (old.prepare("PRAGMA user_version").get()!.user_version !== 1) {
+    if (old.prepare("PRAGMA user_version").get()!.user_version !== version) {
       throw Error("不支持的旧棋局数据版本");
     }
     if (table === "rooms") {
@@ -248,7 +253,9 @@ function importV1(db: DatabaseSync, path: string, table: "rooms" | "history") {
           instance,
           id,
           expires,
-          JSON.stringify({ ...JSON.parse(String(data)), rules: rules() }),
+          version === 2
+            ? data
+            : JSON.stringify({ ...JSON.parse(String(data)), rules: rules() }),
         );
       }
     } else {
@@ -281,7 +288,7 @@ export class Rooms {
   private db: DatabaseSync;
   constructor(path: string, private instance: string) {
     this.db = new DatabaseSync(
-      path === ":memory:" ? path : path + ".v2.sqlite",
+      path === ":memory:" ? path : path + ".v3.sqlite",
     );
     const version = this.db.prepare("PRAGMA user_version").get()!.user_version;
     if (version === 0) {
@@ -295,17 +302,23 @@ export class Rooms {
         ply INTEGER NOT NULL, arrived INTEGER NOT NULL, started INTEGER NOT NULL,
         wait_ms INTEGER, decision TEXT, late TEXT, PRIMARY KEY(instance,id,ply))`);
         if (path !== ":memory:") {
-          importV1(this.db, path, "rooms");
-          importV1(this.db, path + ".agents.sqlite", "rooms");
-          importV1(this.db, path + ".turns.sqlite", "history");
+          const v2 = path + ".v2.sqlite";
+          if (existsSync(v2)) {
+            importGames(this.db, v2, "rooms", 2);
+            importGames(this.db, v2, "history", 2);
+          } else {
+            importGames(this.db, path, "rooms");
+            importGames(this.db, path + ".agents.sqlite", "rooms");
+            importGames(this.db, path + ".turns.sqlite", "history");
+          }
         }
-        this.db.exec("PRAGMA user_version=2; COMMIT");
+        this.db.exec("PRAGMA user_version=3; COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
         this.db.close();
         throw error;
       }
-    } else if (version !== 2) {
+    } else if (version !== 3) {
       this.db.close();
       throw Error("不支持的棋局数据版本");
     }

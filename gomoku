@@ -20,11 +20,18 @@ case "${1:-dev}" in
   agent-probe)
     node tests/agent-embed.mjs
     exec node tests/agent-play.mjs ;;
+  skill)
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797235200}"
+    "$cli" pikg doctor skill/dapp_meta | node -e 'const d=JSON.parse(require("fs").readFileSync(0));const lint=d.data?.checks?.find(x=>x.name==="skill_lint");console.log(lint||d.error);if(!d.data?.healthy||lint?.status!=="ok")process.exit(1)'
+    "$cli" pikg build skill/dapp_meta
+    "$cli" pikg pack skill/dapp_dist
+    "$cli" pikg info "skill/dapp_dist/$(node -p 'require("./skill/dapp_meta/pikg.json").pikg_file')" | node -e 'const d=JSON.parse(require("fs").readFileSync(0));console.log(d.data?.app||d.error,d.data?.pikg_digest);if(!d.data?.valid||d.data.app.app_type!=="agent_skills")process.exit(1)'
+    exec node tests/skill-discovery.mjs ;;
   pack)
     "$cli" pikg doctor dapp_meta | node -e 'let d=JSON.parse(require("fs").readFileSync(0));console.log(d.data?.checks||d.error);if(!d.data?.healthy)process.exit(1)'
     "$cli" pikg build dapp_meta
     "$cli" pikg pack dapp_dist
     "$cli" pikg info "dapp_dist/$(node -p 'require("./dapp_meta/pikg.json").pikg_file')"
     node tests/package.mjs ;;
-  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|pack]"; exit 2 ;;
+  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|skill|pack]"; exit 2 ;;
 esac

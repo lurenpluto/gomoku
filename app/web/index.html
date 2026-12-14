@@ -121,6 +121,11 @@
               <label for="agentSelect">白方棋手</label>
               <select id="agentSelect"></select>
               <button id="reloadAgents" aria-label="刷新 Agent 列表"><svg><use href="#restart"/></svg></button>
+              <label for="agentRules">对战规则</label>
+              <select id="agentRules">
+                <option value="standard">开局发送规则</option>
+                <option value="skill">Gomoku Skill · 实验</option>
+              </select>
               <label for="agentWait">每手等待</label>
               <select id="agentWait">
                 <option value="60000">1 分钟</option>
@@ -197,7 +202,7 @@
       <h2>对弈规则</h2>
       <ol>
         <li>房主执黑，好友、系统 AI 或 Agent 执白。双方在 15 × 15 的棋盘交叉点上轮流落子。</li>
-        <li>Agent 对战每手发送完整棋谱，首手附规则和回传命令。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发或仅本手由本地代下。</li>
+        <li>Agent 对战每手发送完整棋谱，默认首手附规则和回传命令。选用 Gomoku Skill 时需先安装手册并加入棋手的 UI 集合。旧对话可能尚未加载手册。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发或仅本手由本地代下。</li>
         <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过等待上限时由本地棋手接管该手。点「AI 详情」查看选点和用量。</li>
         <li>双方入座后开始计时，离开棋盘期间继续计时。只记录已完成的落子，没有超时判负。</li>
         <li>房主开局前可在设置里选择每人悔棋 1–3 次。悔棋退回到你上一次落子前，对方随后的一手也会撤回。次数各自计算，终局后不能悔棋。</li>

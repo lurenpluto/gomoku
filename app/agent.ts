@@ -9,7 +9,14 @@ export type Opponent = {
   writable: boolean;
   main: boolean;
 };
-export type AgentError = "timeout" | "writer" | "invalid" | "access" | "missing" | "storage";
+export type AgentError =
+  | "skill"
+  | "timeout"
+  | "writer"
+  | "invalid"
+  | "access"
+  | "missing"
+  | "storage";
 export type AgentTurn = {
   request: string;
   attempt: number;
@@ -24,9 +31,11 @@ export type AgentResult = {
   elapsedMs: number;
   deliveryMs?: number;
   reason?: AgentError;
+  skill?: string;
 };
 export type AgentGame = {
   opponent: Opponent;
+  skill?: string;
   waitMs: number;
   sequence: number;
   pending?: AgentTurn;
@@ -35,6 +44,7 @@ export type AgentGame = {
 export interface AgentBridge {
   bucketId: string;
   list(): Promise<Opponent[]>;
+  skill?(id: string): Promise<SkillStatus>;
   read(key: string, agent: string): Promise<unknown>;
 }
 type Entry = {
@@ -46,13 +56,20 @@ type Entry = {
   permission_mode?: string;
 };
 
-export function directory(rows: Entry[], owner: string, primary?: string): Opponent[] {
+export function directory(
+  rows: Entry[],
+  owner: string,
+  primary?: string,
+): Opponent[] {
   const available: Opponent[] = [];
   for (const item of rows) {
-    if (item?.owner_user_id !== owner || item.install?.state !== "ready") continue;
+    if (item?.owner_user_id !== owner || item.install?.state !== "ready") {
+      continue;
+    }
     const { agent_id: id, agent_did: did, display_name } = item;
     if (
-      typeof id !== "string" || !/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(id) ||
+      typeof id !== "string" ||
+      !/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(id) ||
       typeof did !== "string" || !/^did:[a-z0-9]+:\S{1,480}$/i.test(did)
     ) continue;
     const name = typeof display_name === "string" && display_name.trim()
@@ -71,7 +88,11 @@ export function directory(rows: Entry[], owner: string, primary?: string): Oppon
   );
 }
 
-export async function bounded<T>(job: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+export async function bounded<T>(
+  job: Promise<T>,
+  ms: number,
+  signal?: AbortSignal,
+): Promise<T> {
   const limit = Promise.withResolvers<never>();
   const stop = () => limit.reject(new Error("timeout"));
   const timer = setTimeout(stop, ms);
@@ -104,7 +125,9 @@ export function bucketError(error: unknown) {
   const description = [e?.code, e?.message].join(" ");
   if (/\bno_such_key\b/i.test(description)) return null;
   if (/\bbucket_not_found\b/i.test(description)) return "missing";
-  if (/permission_denied|no_?permission|forbidden/i.test(description)) return "access";
+  if (/permission_denied|no_?permission|forbidden/i.test(description)) {
+    return "access";
+  }
   return "storage";
 }
 
@@ -130,6 +153,64 @@ async function readJSON(response: Response, size: number, etag: string) {
   }
 }
 
+export type SkillStatus =
+  | "configured"
+  | "missing"
+  | "disabled"
+  | "mismatch"
+  | "not_selected"
+  | "unknown";
+export const skillVersion = "0.1.0";
+export const skillMarker = "pine-1";
+const skillApp = "gomoku-skill.lurenpluto.bns.did";
+
+export function skillStatus(list: unknown, ui: unknown): SkillStatus {
+  if (!Array.isArray(list)) return "unknown";
+  const matches = list.filter((item) =>
+    item?.name === "gomoku" && item.kind === "work"
+  );
+  if (!matches.length) return "missing";
+  const item = matches[0];
+  const pkg = item.install?.pikg;
+  if (
+    matches.length !== 1 || pkg?.app_id !== skillApp ||
+    pkg.version !== skillVersion ||
+    item.scope !== "ui" ||
+    pkg.pikg_digest !==
+      "sha256:f7a6fb62e19d1e613393a451b3bbe6613415f1f031c95d5e4c41eb6f7c33f608"
+  ) return "mismatch";
+  if (item.enabled === false) return "disabled";
+  const names = (ui as { names?: unknown })?.names;
+  if (item.enabled !== true || !Array.isArray(names)) return "unknown";
+  return names.includes("gomoku") ? "configured" : "not_selected";
+}
+
+export async function discover(
+  bridge: AgentBridge,
+  opponent: Opponent,
+): Promise<SkillStatus> {
+  if (!bridge.skill) return "unknown";
+  try {
+    return await bounded(bridge.skill(opponent.id), 5000);
+  } catch {
+    return "unknown";
+  }
+}
+
+export function skillOwner(bucketId: string) {
+  const owner =
+    /^user\/gomoku\.lurenpluto\.bns\.did\/([A-Za-z0-9_-]{1,64})\/moves$/.exec(
+      bucketId,
+    )?.[1];
+  if (!owner) throw new Problem(400, "对战手册与当前应用或用户名不匹配");
+  return owner;
+}
+
+export function usesSkill(room: Room) {
+  return room.agent?.skill === skillVersion &&
+    room.agent.pending?.attempt === 1;
+}
+
 export function agentBridge(app: string, owner: string): AgentBridge {
   const bucketId = bucket.userBucketId(app, owner, "moves");
   return {
@@ -137,26 +218,45 @@ export function agentBridge(app: string, owner: string): AgentBridge {
     async list() {
       const control = buckyos.getServiceRpcClient("control-panel");
       const [list, main] = await Promise.all([
-        control.call<{ agents: Entry[] }, Record<string, never>>("agent.list", {}),
+        control.call<{ agents: Entry[] }, Record<string, never>>(
+          "agent.list",
+          {},
+        ),
         bounded(
-          control.call<{ agent_id?: string }, Record<string, never>>("user.main_agent.get", {}),
+          control.call<{ agent_id?: string }, Record<string, never>>(
+            "user.main_agent.get",
+            {},
+          ),
           2500,
         ).catch(() => null),
       ]);
       return directory(list.agents, owner, main?.agent_id);
     },
+    async skill(id) {
+      const rpc = buckyos.getServiceRpcClient(id);
+      const [list, ui] = await Promise.all([
+        rpc.call("skills.list", { kind: "work" }),
+        rpc.call("skills.ui_get", {}).catch(() => null),
+      ]);
+      return skillStatus(list, ui);
+    },
     async read(key, agent) {
       const client = buckyos.getBucketClient();
       const binding = await client.get(bucketId, key);
-      if (binding.created_by !== owner + "|" + agent) throw new InvalidReply("writer");
+      if (binding.created_by !== owner + "|" + agent) {
+        throw new InvalidReply("writer");
+      }
       if (
         binding.bucket_id !== bucketId || binding.key !== key ||
         !binding.is_current || binding.is_delete_marker ||
         !Number.isSafeInteger(binding.version) || binding.version < 1 ||
-        !Number.isSafeInteger(binding.size) || binding.size < 1 || binding.size > 1024 ||
+        !Number.isSafeInteger(binding.size) || binding.size < 1 ||
+        binding.size > 1024 ||
         !binding.etag
       ) throw new InvalidReply("invalid");
-      const response = await client.fetchObject(bucketId, key, { version: binding.version });
+      const response = await client.fetchObject(bucketId, key, {
+        version: binding.version,
+      });
       return readJSON(response, binding.size, binding.etag);
     },
   };
@@ -171,14 +271,41 @@ export function beginTurn(previous?: AgentTurn): AgentTurn {
 }
 export const turnKey = (request: string) => "turns/" + request + ".json";
 
-export function instruction(room: Room, bucketId: string, previousAttempt?: unknown) {
+export function instruction(
+  room: Room,
+  bucketId: string,
+  previousAttempt?: unknown,
+) {
   const { request, attempt } = room.agent!.pending!;
   const last = room.agent!.results.at(-1);
   const { choices } = shortlist(room.moves);
+  if (usesSkill(room)) {
+    const owner = skillOwner(bucketId);
+    const header = "松间五子棋 / gomoku / " + room.id.slice(0, 8) + " / 第 " +
+      (room.moves.length + 1) +
+      " 手。按当前对话中的 gomoku 手册执行。缺手册仅回复缺失，勿写入。";
+    return {
+      prompt: header + "\n" +
+        JSON.stringify({
+          moves: room.moves,
+          choices,
+          request,
+          revision: room.revision,
+          owner,
+        }),
+      promptMode: "skill",
+    };
+  }
   const lines = [
-    "松间五子棋 · 局 " + room.id.slice(0, 8) + " · 第 " + (room.moves.length + 1) +
+    "松间五子棋 · 局 " + room.id.slice(0, 8) + " · 第 " +
+    (room.moves.length + 1) +
     " 手，执白选点并提交。",
-    JSON.stringify({ moves: room.moves, choices, request, revision: room.revision }),
+    JSON.stringify({
+      moves: room.moves,
+      choices,
+      request,
+      revision: room.revision,
+    }),
   ];
   const afterUndo = room.rules.undos.at(-1)?.revision === room.revision - 1;
   if (
@@ -200,11 +327,21 @@ export function instruction(room: Room, bucketId: string, previousAttempt?: unkn
 }
 
 export function validateMove(value: unknown, room: Room) {
-  const move = value as { point: number; request: string; revision: number };
+  const move = value as {
+    point: number;
+    request: string;
+    revision: number;
+    skill?: string;
+  };
+  const skill = usesSkill(room);
+  if (skill && move?.skill !== skillMarker) throw new InvalidReply("skill");
   if (
-    !move || typeof move !== "object" || Object.keys(move).length !== 3 ||
-    move.request !== room.agent?.pending?.request || move.revision !== room.revision ||
-    !Number.isInteger(move.point) || !shortlist(room.moves).choices.includes(move.point)
+    !move || typeof move !== "object" ||
+    Object.keys(move).length !== (skill ? 4 : 3) ||
+    move.request !== room.agent?.pending?.request ||
+    move.revision !== room.revision ||
+    !Number.isInteger(move.point) ||
+    !shortlist(room.moves).choices.includes(move.point)
   ) throw new InvalidReply("invalid");
   return move.point;
 }

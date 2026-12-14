@@ -14,7 +14,7 @@ const server = spawn(tool + "/runtime/deno", [
   "--no-remote",
   "--allow-net=127.0.0.1",
   "--allow-env",
-  "--allow-read=app," + tool + "/cli",
+  "--allow-read=app,skill/skills," + tool + "/cli",
   "tests/agent-bucket.mjs",
   tool,
 ], { stdio: ["ignore", "pipe", "inherit"] });
@@ -257,6 +257,65 @@ try {
   assert.equal(await page.locator("#conversation iframe").count(), 0);
   assert.equal(await page.isVisible("#chatPane"), false);
   assert.equal(await page.isVisible("#agentInfo"), false);
+  const skill = (body) => fetch(base + "/test-skill", { method: "POST", body });
+  const start = (await prompts()).length;
+  await page.click("#myAgent");
+  await page.waitForSelector("#agentSelect:enabled");
+  await page.selectOption("#agentRules", "skill");
+  await page.getByText(/未发现 gomoku/).waitFor();
+  assert.ok(await page.isDisabled("#action"));
+  await skill("old");
+  await page.click("#reloadAgents");
+  await page.getByText(/已加入新对话/).waitFor();
+  assert.ok(await page.isEnabled("#action"));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.screenshot({ path: "test-results/agent-skill.png", fullPage: true });
+  await page.click("#action");
+  await page.locator("#agentStatus").filter({ hasText: /Skill ·/ }).waitFor();
+  await page.getByText("会话已就绪", { exact: true }).waitFor();
+  await cells.nth(112).click();
+  await page.getByText(/未收到匹配的手册标记/).waitFor();
+  assert.equal(await occupied.count(), 1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.click("#retryAgent:enabled");
+  await page.locator("#cells .white").waitFor();
+  await skill("active");
+  await round(111);
+  await page.reload();
+  await page.locator("#cells .white").nth(1).waitFor();
+  await round(0);
+  await page.click("#diagnostic");
+  await page.getByText(/标记匹配 2\/3/).waitFor();
+  const downloadSkill = page.waitForEvent("download");
+  await page.click("#export");
+  const skillFile = await downloadSkill;
+  const output = readFileSync(await skillFile.path(), "utf8");
+  await skillFile.delete();
+  assert.doesNotMatch(output, /pine-1|turns\/|buckyos bucket put|alice|jarvis\.zone/);
+  const replay = JSON.parse(output).agent;
+  assert.equal(replay.skill, "0.1.0");
+  assert.deepEqual(replay.turns.map((t) => t.skill), [undefined, "0.1.0", "0.1.0"]);
+  await page.click("#telemetry .close");
+  await page.click("#endGame:enabled");
+  await page.click("#confirmCommand");
+  await page.getByText("对局已结束", { exact: true }).waitFor();
+  await page.click("#action");
+  await page.locator("#agentStatus").filter({ hasText: /Skill ·/ }).waitFor();
+  await page.getByText("会话已就绪", { exact: true }).waitFor();
+  await page.waitForFunction(() =>
+    document.querySelectorAll("#cells .black,#cells .white").length === 0
+  );
+  await round(112);
+  const sentSkill = (await prompts()).slice(start);
+  assert.deepEqual(sentSkill.map((item) => item.mode), ["skill", "full", "skill", "skill", "skill"]);
+  assert.ok(sentSkill[0].chars < sentSkill[1].chars);
+  assert.equal((await (await fetch(base + "/test-status")).json()).failed, false);
+  console.log(
+    "Skill 发现、手册命令、旧格式拒绝、补全、刷新、导出和再来一局通过，首手字符数",
+    sentSkill[0].chars,
+    "补全",
+    sentSkill[1].chars,
+  );
   assert.deepEqual(errors, []);
   console.log(
     "Agent 落子后延迟回复、黑棋先下且只发送一次、上一局回复延迟时保留会话开新局、离局释放通过",

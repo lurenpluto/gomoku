@@ -105,7 +105,7 @@ function checkScopes(permissions) {
     );
 }
 
-export async function checkPackage(directory = root) {
+export async function checkPackage(directory = root, dist = join(directory, "dapp_dist")) {
   const dir = join(directory, "dapp_meta");
   const manifest = await json(join(dir, "app.json"));
   const packaging = await json(join(dir, "pikg.json"));
@@ -114,7 +114,7 @@ export async function checkPackage(directory = root) {
     !/^\d+\.\d+\.\d+$/.test(version) || manifest.did !== did ||
     packaging.pikg_file !== `gomoku-${version}.pikg`
   ) throw Error("应用身份或版本元数据不一致");
-  const path = join(directory, "dapp_dist", packaging.pikg_file);
+  const path = join(dist, packaging.pikg_file);
   const info = await runCli(["pikg", "info", path]);
   const { app, app_doc: doc } = info;
   const digest = sha(await readFile(path));
@@ -136,7 +136,10 @@ export async function checkPackage(directory = root) {
   ) throw Error("五子棋 PIKG 缺少 Agent 落子临时桶或存储配置不匹配");
   const signature = info.signature_validation === "not-present" ? "未签名" : info.signature_validation;
   console.log(`松间五子棋 ${version} · 包签名状态 ${signature} · ${digest}`);
-  return { version, path, digest, objectId: app.app_doc_object_id, permissions: doc.permissions };
+  return {
+    version, path, digest, objectId: app.app_doc_object_id, permissions: doc.permissions,
+    doc, signer: info.signature?.signer_did ?? null,
+  };
 }
 
 async function build() {
@@ -317,17 +320,13 @@ export async function cliCommand(directory, args, input) {
   return ["--input", path, ...args];
 }
 
-async function main(flags) {
-  if (flags.length === 1 && flags[0] === "--help") return console.log(usage);
-  if (flags.length === 1 && flags[0] === "--probe") {
-    return console.log("本机 HTTPS、页面与匿名访问检查通过", await probe());
-  }
-  if (flags.some((x) => !["--check", "--build"].includes(x)) || new Set(flags).size !== flags.length) {
-    throw Error(usage);
-  }
-  const candidate = flags.includes("--build") ? await build() : await checkPackage();
-  if (flags.includes("--check")) return;
-  console.log("部署到", zone, "首次安装授权定向与开放邀请，升级保留现有权限。");
+export { did, endpoint, owner, root, runCli, sha, signal, zone };
+
+export function handleInterrupts() {
+  for (const event of ["SIGINT", "SIGTERM"]) process.once(event, () => cancelled.abort());
+}
+
+export async function withAdminSession(action) {
   const token = await requestAdminSession(await readPassword());
   const parent = join(root, ".local");
   await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -356,6 +355,24 @@ async function main(flags) {
       await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
       return { ...pkg, path };
     };
+    return await action({ run, snapshot, sessionToken: () => readFile(tokenFile, "utf8"), directory });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function main(flags) {
+  if (flags.length === 1 && flags[0] === "--help") return console.log(usage);
+  if (flags.length === 1 && flags[0] === "--probe") {
+    return console.log("本机 HTTPS、页面与匿名访问检查通过", await probe());
+  }
+  if (flags.some((x) => !["--check", "--build"].includes(x)) || new Set(flags).size !== flags.length) {
+    throw Error(usage);
+  }
+  const candidate = flags.includes("--build") ? await build() : await checkPackage();
+  if (flags.includes("--check")) return;
+  console.log("部署到", zone, "首次安装授权定向与开放邀请，升级保留现有权限。");
+  await withAdminSession(async ({ run, snapshot, directory }) => {
     const result = await install(
       run,
       await snapshot(candidate),
@@ -364,13 +381,11 @@ async function main(flags) {
     );
     console.log("操作", result.submitted.action, "任务", result.submitted.task_id ?? "无");
     console.log("OOD 验收通过", await verifyDeployment(run, result.candidate));
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  for (const event of ["SIGINT", "SIGTERM"]) process.once(event, () => cancelled.abort());
+  handleInterrupts();
   main(process.argv.slice(2)).catch((error) => {
     console.error(String(error.message).replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "[REDACTED]"));
     process.exitCode = 1;

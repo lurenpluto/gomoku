@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "did": "did:bns:gomoku-skill.lurenpluto",
+  "name": "gomoku-skill",
+  "version": "0.1.0",
+  "owner": "did:bns:lurenpluto",
+  "author": "did:bns:lurenpluto",
+  "show_name": "松间五子棋 · 对战手册",
+  "categories": [
+    "agent_skills"
+  ],
+  "permissions": [],
+  "selector_type": "single",
+  "service_config_tips": {}
+}

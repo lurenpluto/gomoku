@@ -158,6 +158,7 @@ export function syncAgentStats(agent) {
   if (!agent) return;
   const { results, waitMs, pending } = agent;
   agentStats = {
+    skill: agent.skill,
     waitMs,
     pending: pending && {
       attempt: pending.attempt,
@@ -165,10 +166,11 @@ export function syncAgentStats(agent) {
       error: pending.error,
     },
     turns: results.map((
-      { source, via, attempt, elapsedMs, deliveryMs, reason },
+      { source, via, attempt, elapsedMs, deliveryMs, reason, skill },
       index,
     ) => ({
       ply: 2 * (index + 1),
+      skill,
       source,
       via,
       attempt,
@@ -191,7 +193,12 @@ function summarizeAI() {
       : "—";
     const delay = events.find((e) => e.event === "move_to_idle");
     $("aiSummary").hidden = false;
-    $("aiSummary").textContent = "Agent 选点 " + selected.length +
+    const skill = agentStats.skill
+      ? "Skill " + agentStats.skill + " · 标记匹配 " +
+        selected.filter((o) => o.skill === agentStats.skill).length + "/" +
+        outcomes.length + " 手 · "
+      : "";
+    $("aiSummary").textContent = skill + "Agent 选点 " + selected.length +
       " 手 · 平均 " + avg +
       " · 桶事件 " + notifications + " 手 · 查桶 " +
       (selected.length - notifications) +
@@ -250,6 +257,7 @@ function inspect(item, button) {
   const notes = ["服务端提交共 " + trace.serverMs + " ms"];
   if (trace.agent) {
     const a = trace.agent;
+    if (a.skill) notes.push("Skill " + a.skill + " 回传标记匹配");
     if (a.source === "agent") {
       notes.unshift(
         (a.via === "kevent" ? "桶事件" : "定时查桶") + " · 回传 " +

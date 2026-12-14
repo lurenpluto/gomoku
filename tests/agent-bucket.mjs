@@ -11,7 +11,7 @@ const tool = pathToFileURL(Deno.args[0] + "/cli/");
 const { installHost } = await import(new URL("runtime/host.ts", tool).href);
 const { createBucketModule } = await import(new URL("modules/bucket.ts", tool).href);
 const put = createBucketModule().commands.find((c) => c.verb === "put");
-const app = "gomoku.example.bns.did", owner = "alice", agent = "jarvis.zone.invalid";
+const app = "gomoku.lurenpluto.bns.did", owner = "alice", agent = "jarvis.zone.invalid";
 const instance = app + "@" + owner;
 const token = "fixture." + btoa(JSON.stringify({
   iss: "verify-hub",
@@ -25,7 +25,7 @@ const token = "fixture." + btoa(JSON.stringify({
 for (
   const [name, value] of Object.entries({
     APP_ID: app,
-    APP_DID: "did:bns:gomoku.example",
+    APP_DID: "did:bns:gomoku.lurenpluto",
     DATA_DIR: "/tmp",
     OWNER_USER_ID: owner,
     APP_INSTANCE_ID: instance,
@@ -48,7 +48,8 @@ const entry = {
   install: { state: "ready" },
   permission_mode: "read_write",
 };
-let fault, wrongWriter = false;
+let fault, wrongWriter = false, skillState = "missing";
+const manual = Deno.readTextFileSync("skill/skills/cmd_skills/gomoku/SKILL.md");
 globalThis.fetch = async (input, init) => {
   try {
     const url = String(input);
@@ -99,6 +100,26 @@ globalThis.fetch = async (input, init) => {
         }, entry],
       });
     }
+    if (url === origin + "/kapi/" + agent) {
+      if (method === "skills.ui_get") return ok({ names: ["ui_core", "gomoku"] });
+      assert.equal(method, "skills.list");
+      assert.equal(params.kind, "work");
+      return ok(
+        skillState === "missing" ? [] : [{
+          kind: "work",
+          name: "gomoku",
+          enabled: true,
+          scope: "ui",
+          install: {
+            pikg: {
+              app_id: "gomoku-skill.lurenpluto.bns.did",
+              version: "0.1.0",
+              pikg_digest: "sha256:f7a6fb62e19d1e613393a451b3bbe6613415f1f031c95d5e4c41eb6f7c33f608",
+            },
+          },
+        }],
+      );
+    }
     assert.equal(url, origin + "/kapi/nfs-server");
     assert.equal(method, "bucket.get");
     assert.equal(params.bucket_id, id);
@@ -117,12 +138,23 @@ let rule;
 async function submit(text) {
   const lines = text.split("\n");
   const { moves, choices, request, revision } = JSON.parse(lines[1]);
-  const game = /^松间五子棋 · 局 ([a-f0-9]{8}) · 第 (\d+) 手/.exec(lines[0]);
+  const skill = text.startsWith("松间五子棋 / gomoku / ");
+  const game = skill
+    ? /^松间五子棋 \/ gomoku \/ ([a-f0-9]{8}) \/ 第 (\d+) 手/.exec(lines[0])
+    : /^松间五子棋 · 局 ([a-f0-9]{8}) · 第 (\d+) 手/.exec(lines[0]);
   assert.ok(game);
   assert.equal(Number(game[2]), moves.length + 1);
   assert.ok(Number.isInteger(revision) && revision >= moves.length + 1);
   const command = lines.find((line) => line.startsWith("buckyos bucket put "));
-  if (command) {
+  let marker;
+  if (skill) {
+    assert.equal(lines.length, 2);
+    assert.equal(JSON.parse(lines[1]).owner, owner);
+    assert.doesNotMatch(text, /pine-1|bucket|15×15|--if-absent/);
+    const template = manual.split("\n").find((line) => line.startsWith("buckyos bucket put "));
+    rule = { game: game[1], command: template.replace("OWNER", owner), request: "REQUEST" };
+    if (skillState === "active") marker = JSON.parse(manual.match(/固定为 `("[^"]+")`/)[1]);
+  } else if (command) {
     assert.match(text, /15×15/);
     assert.match(text, /两处 UUID/);
     rule = { game: game[1], command, request };
@@ -139,10 +171,17 @@ async function submit(text) {
     rule.command.replaceAll(rule.request, request),
     "buckyos bucket put " + target + " " + file + " --content-type application/json --if-absent",
   );
-  forms.push({ game: game[1], mode: command ? "full" : "compact", chars: Array.from(text).length });
+  forms.push({
+    game: game[1],
+    mode: skill ? "skill" : command ? "full" : "compact",
+    chars: Array.from(text).length,
+  });
   assert.ok(!data.has(key), "重复提交棋谱");
   const point = choices[0];
-  files.set(file, new TextEncoder().encode(JSON.stringify({ request, revision, point })));
+  files.set(
+    file,
+    new TextEncoder().encode(JSON.stringify({ request, revision, point, skill: marker })),
+  );
   const send = () =>
     put.handler({
       connection: { endpoint: origin + "/kapi" },
@@ -200,6 +239,10 @@ document.querySelector("#change").onclick=()=>change("trial-session-b");
 </script>`;
 const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
   const path = new URL(req.url).pathname;
+  if (path === "/test-skill" && req.method === "POST") {
+    skillState = await req.text();
+    return new Response("ok");
+  }
   if (path === "/test-writer" && req.method === "POST") {
     wrongWriter = await req.text() === "other";
     return new Response("ok");

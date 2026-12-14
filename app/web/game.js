@@ -218,7 +218,9 @@ async function api(path, data, signal, retry = true) {
     !res.ok ||
     !(result.state || result.ticket || result.analysis || result.stats ||
       Array.isArray(result.models) || Array.isArray(result.agents) ||
-      Array.isArray(result.rooms))
+      Array.isArray(result.rooms) ||
+      (path.startsWith("/api/rooms/agents?skill=") &&
+        typeof result.status === "string"))
   ) {
     const err = new Error(result.error || `服务响应异常 (${res.status})`);
     err.status = res.status;
@@ -882,6 +884,7 @@ $("action").onclick = async () => {
         opponent: "agent",
         agentId: state.agent.opponent.id,
         waitMs: state.agent.waitMs,
+        skill: !!state.agent.skill,
       }
       : { opponent: "ai" };
     return navigate({ rematch: { ...rematch, undoLimit: state.undo.limit } });
@@ -928,6 +931,7 @@ $("action").onclick = async () => {
   $("friend").disabled = $("computer").disabled = $("myAgent").disabled = true;
   if (versusAgent) {
     $("agentSelect").disabled =
+      $("agentRules").disabled =
       $("reloadAgents").disabled =
       $("agentWait")
         .disabled =
@@ -970,6 +974,7 @@ $("action").onclick = async () => {
         false;
     if (versusAgent) {
       $("agentSelect").disabled =
+        $("agentRules").disabled =
         $("reloadAgents").disabled =
         $("agentWait")
           .disabled =

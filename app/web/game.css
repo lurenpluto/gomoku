@@ -1472,7 +1472,7 @@ dialog form {
   align-items: center;
   margin: -5px 0 14px;
 }
-#agentWait {
+#agentWait, #agentRules {
   grid-column: span 2;
 }
 #agentNote, #agentInfo, #chatStatus {
