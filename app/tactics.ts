@@ -10,11 +10,32 @@ for (let p = 0; p < 225; p++) {
   }
 }
 
+export function evaluate(moves: number[], point: number) {
+  const board = new Uint8Array(225);
+  moves.forEach((p, i) => board[p] = i % 2 ? 2 : 1);
+  let attack = 0, block = 0, threes = 0;
+  const wins = new Set<number>();
+  for (const index of through[point]) {
+    let black = 0, white = 0, empty = -1;
+    for (const p of lines[index]) {
+      if (board[p] === 1) black++;
+      else if (board[p] === 2) white++;
+      else if (p !== point) empty = p;
+    }
+    if (!white) block = Math.max(block, black);
+    if (black) continue;
+    attack = Math.max(attack, white + 1);
+    if (white === 2) threes++;
+    if (white === 3) wins.add(empty);
+  }
+  return { point, attack, block, threes, wins: [...wins] };
+}
+
 const depth = 3;
 const fork = -1;
 type Attack = { turns: number; points: number[] };
 
-export function shortlist(moves: number[], search = true) {
+export function shortlist(moves: number[], autoTactics = true) {
   const board = new Uint8Array(225);
   const black = new Uint8Array(lines.length),
     white = new Uint8Array(lines.length);
@@ -40,7 +61,7 @@ export function shortlist(moves: number[], search = true) {
     (p % 15 - 7) ** 2 + (Math.floor(p / 15) - 7) ** 2;
   const rank = (a: number, b: number) =>
     score[b] - score[a] || center(a) - center(b);
-  if (win.size || block.size) {
+  if (autoTactics && (win.size || block.size)) {
     return {
       choices: [...(win.size ? win : block)].sort(rank).slice(0, 8),
       tactic: win.size ? "win" : "block",
@@ -93,7 +114,7 @@ export function shortlist(moves: number[], search = true) {
 
   const options = Array.from(board.keys()).filter((p) => !board[p]).sort(rank);
   const ordinary = { choices: options.slice(0, 8), tactic: undefined };
-  if (!search || moves.length < 5) return ordinary;
+  if (!autoTactics || moves.length < 5) return ordinary;
   const finish = attack(white, black, depth);
   if (finish) {
     return {

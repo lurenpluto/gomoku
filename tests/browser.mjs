@@ -16,7 +16,20 @@ const server = spawn(process.env.BUCKYOS_TOOL_ROOT + "/runtime/deno", [
   "tests/serve.ts",
 ], { stdio: ["ignore", "pipe", "inherit"] });
 const errors = [];
+const version = JSON.parse(readFileSync("dapp_meta/app.json", "utf8")).version;
 let browser;
+async function checkBanner(page) {
+  const label = page.locator("header #appVersion");
+  await label.waitFor();
+  assert.equal(await label.innerText(), "v" + version);
+  assert.ok(await page.locator("header").evaluate((header) => {
+    const brand = header.querySelector(".brand").getBoundingClientRect();
+    const tools = header.querySelector(".tools").getBoundingClientRect();
+    const box = header.getBoundingClientRect();
+    return brand.right <= tools.left && tools.right <= innerWidth &&
+      brand.top >= box.top && brand.bottom <= box.bottom;
+  }), "版本号或标题与右侧按钮重叠或溢出");
+}
 async function markBoard(page) {
   await page.evaluate(() =>
     globalThis.testBoard = document.getElementById("cells")
@@ -85,6 +98,7 @@ try {
     await host.goto(base);
     await host.locator("#action:enabled").waitFor();
     if (mode === "ws") {
+      await checkBanner(host);
       await host.screenshot({ path: "test-results/home.png" });
       await host.click("#rules");
       await host.locator("#help[open] .close").click();
@@ -233,10 +247,7 @@ try {
       const data = await exportLog(page);
       const serialized = JSON.stringify(data);
       assert.equal(data.schemaVersion, 2);
-      assert.equal(
-        data.appVersion,
-        JSON.parse(readFileSync("dapp_meta/app.json", "utf8")).version,
-      );
+      assert.equal(data.appVersion, version);
       assert.equal(data.seat, index ? "white" : "black");
       assert.equal(data.mode, mode);
       assert.equal(data.revision, 12);
@@ -490,6 +501,11 @@ try {
   }]);
   await ai.goto(installed);
   await ai.locator("#did").waitFor();
+  for (const width of [320, 360, 390, 540, 541, 660, 661, 940, 941, 1440]) {
+    await ai.setViewportSize({ width, height: 900 });
+    await checkBanner(ai);
+  }
+  console.log("五子棋版本与打包清单一致，手机至桌面 10 种宽度的标题和工具栏正常 ✓");
   await ai.click("#computer");
   assert.equal(await ai.isVisible("#target"), false);
   assert.match(await ai.innerText("#aiInfo"), /额度/);
@@ -503,6 +519,7 @@ try {
   assert.equal(await ai.isVisible("#analysis"), false);
   assert.equal(await ai.isVisible("#channels"), false);
   await ai.click("#diagnostic");
+  assert.equal(await ai.isChecked("#autoTactics"), true);
   assert.deepEqual(await ai.locator("#aiWait option").allTextContents(), [
     "15 秒",
     "30 秒",
@@ -854,6 +871,77 @@ try {
   console.log(
     "策略组可按手选择、恢复和清除，目录为空时保留棋盘，预检与实际路由和日志已核对 ✓",
   );
+  await ai.click("#hideAI");
+  await ai.click("#back");
+  await ai.getByRole("button", { name: "新建对局" }).click();
+  await ai.click("#computer");
+  assert.equal(await ai.getAttribute("#directAI", "aria-pressed"), "true");
+  await ai.click("#pineAI");
+  await checkBanner(ai);
+  assert.match(await ai.innerText("#aiInfo"), /最多请求模型两次/);
+  assert.equal(await ai.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await ai.screenshot({ path: "test-results/pine-mobile.png" });
+  await ai.click("#diagnostic");
+  await ai.uncheck("#autoTactics");
+  assert.match(await ai.innerText("#tacticsHint"), /已关闭/);
+  await ai.locator("#tacticsHint").scrollIntoViewIfNeeded();
+  assert.equal(await ai.locator("#telemetry").evaluate((d) => d.scrollWidth <= d.clientWidth), true);
+  await ai.screenshot({ path: "test-results/tactics-mobile.png" });
+  await ai.click("#telemetry .close");
+  await ai.click("#action");
+  await ai.locator("#status.live").waitFor({ state: "attached" });
+  assert.equal(await ai.innerText("#white b"), "松间棋手");
+  await ai.setViewportSize({ width: 1480, height: 900 });
+  await ai.click("#showAI");
+  await ai.locator("#cells button").nth(112).click();
+  await ai.locator("#steps").getByText(/比较候选点/).waitFor();
+  await ai.locator("#steps .waiting").waitFor();
+  assert.match(await ai.innerText("#steps"), /战术接管已关闭/);
+  await ai.locator("#steps").getByText(/校验落子/).waitFor();
+  assert.match(await ai.innerText("#steps"), /试走 · 白 H7 → 黑 G8/);
+  assert.match(await ai.innerText("#usageNumbers"), /233/);
+  assert.match(await ai.innerText("#aiInfo"), /松间棋手 · 2 次请求/);
+  await ai.screenshot({ path: "test-results/pine-turn.png" });
+  await ai.click("#hideAI");
+  await ai.click("#diagnostic");
+  const pineLog = await exportLog(ai);
+  assert.equal(pineLog.engine, "xllm");
+  assert.doesNotMatch(JSON.stringify(pineLog), /private|encrypted|alice|tool_use/);
+  const pineReport = compareAI(pineLog);
+  assert.equal(pineReport.decisions, 1);
+  assert.equal(pineReport.selected, 1);
+  assert.equal(pineReport.calls, 2);
+  assert.equal(pineReport.tools, 2);
+  assert.equal(pineReport.tokens, 233);
+  assert.ok(pineReport.rows.every((row) => row["战术接管"] === "关"));
+  await ai.click("#compareModels");
+  await ai.locator("#statsStatus").getByText(/2 次模型调用/).waitFor();
+  assert.match(await ai.innerText("#modelRows"), /松间棋手/);
+  assert.match(await ai.innerText("#modelRows"), /战术接管关闭/);
+  await ai.click("#modelReport .close");
+  await ai.click("#telemetry .close");
+  await ai.reload();
+  await ai.locator("#status.live").waitFor({ state: "attached" });
+  assert.equal(await ai.innerText("#white b"), "松间棋手");
+  await checkBanner(ai);
+  await ai.click("#diagnostic");
+  assert.equal(await ai.isChecked("#autoTactics"), false);
+  await ai.check("#autoTactics");
+  await ai.click("#telemetry .close");
+  await ai.click("#showAI");
+  await ai.locator("#steps").getByText(/试走/).waitFor();
+  assert.match(await ai.innerText("#steps"), /战术接管已关闭/);
+  await ai.click("#hideAI");
+  await ai.click("#action");
+  await ai.locator("button[value=resign]").click();
+  await ai.getByRole("heading", { name: "AI 获胜" }).waitFor();
+  const previousPine = ai.url();
+  await ai.click("#action");
+  await ai.waitForURL((url) => url.href !== previousPine);
+  assert.equal(await ai.innerText("#white b"), "松间棋手");
+  await ai.click("#back");
+  await ai.getByRole("link", { name: /松间棋手.*继续对局/ }).first().waitFor();
+  console.log("松间棋手切换、工具进度、请求统计、导出、恢复和再来一局 ✓");
   await ai.close();
   console.log("好友列表、回局和 AI 再来一局复用原棋盘，旧记录和计时不串局 ✓");
   console.log(

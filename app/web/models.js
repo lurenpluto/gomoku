@@ -28,7 +28,7 @@ function choices(models) {
     const key = name + "@" + item.providerTag;
     const group = groups.get(key) ??
       { name, tag: item.providerTag, profile: item.profile, variants: [] };
-    group.variants.push({ id: item.id, level });
+    group.variants.push({ id: item.id, level, tools: item.tools });
     groups.set(key, group);
   }
   const order = Object.keys(levels);
@@ -190,6 +190,9 @@ export function setupModels(api, current) {
         effort.disabled = effort.options.length < 2;
         hint.textContent = "服务 #" + family.tag + " · " +
           (family.variants.length > 1 ? "可切换推理级别" : "仅提供当前级别");
+        const tools = family.variants.find((v) => v.id === selected)?.tools;
+        if (tools === false) hint.textContent += "。该档位不支持松间棋手的工具调用。";
+        if (tools === undefined && current()?.xllm) hint.textContent += "。平台未标明工具能力。";
       } else {
         hint.textContent = selected
           ? "请重新选择模型，或改为跟随系统。"
@@ -351,14 +354,16 @@ function renderRow(row) {
   const record = total
     ? ` · 白棋 ${row.wins} 胜 ${row.losses} 负 ${row.draws} 和`
     : "";
-  card.append(head, node("small", meta + tag + record));
+  const tactics = row.autoTactics === false ? "战术接管关闭" : "战术接管开启";
+  const player = row.xllm ? "松间棋手 · xLLM" : "系统 AI";
+  card.append(head, node("small", [player, tactics, meta + tag + record].join(" · ")));
   const reasons = Object.entries(row.failures).map(([reason, count]) =>
     aiLabel({ source: "fallback", reason }).split("，")[0] + " " + count + " 次"
   );
   if (reasons.length) card.append(node("small", reasons.join(" · ")));
   for (
     const [label, value] of [
-      ["采用 / 调用", row.adopted + " / " + row.calls],
+      [row.xllm ? "落子 / 请求" : "采用 / 调用", row.adopted + " / " + row.calls],
       ["平均响应", seconds(row.meanMs)],
       [
         "平均 Token",

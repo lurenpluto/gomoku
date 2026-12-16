@@ -2,7 +2,7 @@
   "schema_version": 1,
   "did": "did:bns:gomoku.lurenpluto",
   "name": "gomoku",
-  "version": "0.8.2",
+  "version": "0.10.1",
   "owner": "did:bns:lurenpluto",
   "author": "did:bns:lurenpluto",
   "show_name": "松间五子棋",
@@ -16,8 +16,8 @@
   "presentation": {
     "title": { "zh-CN": "松间五子棋", "en": "Pine Gomoku" },
     "summary": {
-      "zh-CN": "邀请好友切磋或挑战你的 Agent，也可与系统 AI 和自己的 Agent 对弈。",
-      "en": "Play a friend, the system AI or your Agent, or invite a friend to challenge your Agent."
+      "zh-CN": "邀请好友切磋，好友可派自己的 Agent 应战。也可挑战系统 AI 或自己的 Agent。",
+      "en": "Invite friends to play in person or with their own Agent. Challenge the system AI or your own Agent."
     },
     "description": {},
     "icons": {},

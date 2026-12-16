@@ -122,7 +122,7 @@ globalThis.fetch = async (input, init) => {
       assert.deepEqual(params, {
         api_type: "llm",
         logical_model: "llm.chat",
-        requirements: { json_schema: true },
+        requirements: observed.filter((m) => m === method).length > 1 ? { json_schema: true, tool_call: true } : { json_schema: true },
         disable: { web_search: true },
         route_group: groupId,
         estimated_output_tokens: 192,
@@ -148,7 +148,7 @@ globalThis.fetch = async (input, init) => {
         assert.ok(!("exact_model" in params));
         assert.equal(
           params.route_group,
-          observed.filter((m) => m === method).length === 3 ? groupId : undefined,
+          observed.filter((m) => m === method).length >= 3 ? groupId : undefined,
         );
       } else {
         assert.equal(params.exact_model, "test-model:reasoning-low@private");
@@ -172,6 +172,23 @@ globalThis.fetch = async (input, init) => {
       );
       const choices = params.response_format.json_schema.schema.properties.point.enum;
       assert.equal(choices.length, 8);
+      if (params.tools) {
+        assert.deepEqual(params.tools.map((t) => t.name).sort(), ["compare_moves", "simulate_reply"]);
+        assert.equal(params.requirements.tool_call, true);
+        return response({
+          status: "succeeded",
+          task_id: "private",
+          message: { role: "assistant", content: [{
+            type: "tool_use", call_id: "first", name: "compare_moves", args: { points: choices },
+          }] },
+          usage: { input_tokens: 30, output_tokens: 20, total_tokens: 50 },
+          route_trace: { attempts: [], final_model: groupModel },
+        });
+      }
+      if (params.messages.at(-1)?.role === "tool") {
+        assert.match(JSON.stringify(params.messages.at(-1)), /attack/);
+        assert.equal(params.requirements.tool_call, undefined);
+      }
       if (observed.filter((m) => m === method).length === 2) {
         return Response.json({
           error: "private",
@@ -187,7 +204,7 @@ globalThis.fetch = async (input, init) => {
           role: "assistant",
           content: [{
             type: "text",
-            text: JSON.stringify({ point: choices[2] }),
+            text: JSON.stringify({ point: choices[2], intent: "连接" }),
           }],
         },
         usage: { input_tokens: 101, output_tokens: 5, total_tokens: 106 },
@@ -223,15 +240,17 @@ try {
     /frame-src zone\.invalid;/,
   );
   assert.equal((await http(base + "/agent.js")).status, 200);
+  assert.equal((await http(base + "/away.js")).status, 200);
   assert.equal((await http(base + "/frame/app-frame.mjs")).status, 200);
   assert.equal((await http(base + "/frame/node.mjs")).status, 404);
+  assert.equal((await http(base + "/frame/xllm.mjs")).status, 404);
   const config = await (await http(base + "/api/config")).json();
   assert.match(config.version, /^\d+\.\d+\.\d+$/);
   assert.equal((await http(base + "/turns.js")).status, 200);
   assert.equal((await http(base + "/models.js")).status, 200);
   const ui = await http(base + "/diagnostics.js");
   assert.equal(ui.status, 200);
-  assert.match(await ui.text(), /schemaVersion: 2/);
+  assert.match(await ui.text(), /schemaVersion: room\?\.xllm \? 3 : 2/);
   const request = async (path, token, data, status = 200) => {
     const r = await http(base + "/api/rooms" + path, {
       method: data ? "POST" : "GET",
@@ -371,6 +390,22 @@ try {
   assert.deepEqual(last.choices, [81]);
   assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 3);
   assert.equal((await request("/stats", owner)).stats.calls, 4);
+  const pine = await request("", owner, { opponent: "xllm" }, 201);
+  assert.equal(pine.xllm, true);
+  const pinePath = "/" + pine.id;
+  await request(pinePath + "/play", owner, {
+    type: "move", point: 112, revision: 1, aiGroup: groups[0].id, autoTactics: false,
+  });
+  const played = await request(pinePath + "?after=2", owner);
+  assert.equal(played.moves.length, 2);
+  const summary = (await request(pinePath + "/analysis", owner)).analysis.turns[0].ai;
+  assert.equal(summary.autoTactics, false);
+  assert.equal(summary.source, "aicc", JSON.stringify(summary));
+  assert.equal(summary.loop.calls.length, 2);
+  assert.equal(summary.loop.tools[0].rows.length, 8);
+  assert.equal(summary.totalTokens, 156);
+  assert.doesNotMatch(JSON.stringify(summary), /private|fixture|alice/);
+  assert.equal(observed.filter((m) => m === "helper.llm_chat").length, 5);
   console.log("PIKG / AppService SDK + mock kRPC", observed);
 } finally {
   if (failure) console.error(failure);

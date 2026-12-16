@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { buckyos } from "./sdk.ts";
-import type { Room } from "./game.ts";
+import { pine, type Room } from "./game.ts";
 import { modelInfo } from "./models.ts";
+import { type Loop, runPine } from "./xllm.ts";
 import { shortlist } from "./tactics.ts";
 
 export { shortlist };
@@ -41,23 +42,28 @@ export function selection(target?: Target) {
 }
 
 const intentions = ["进攻", "防守", "连接", "牵制", "布局"];
-export type Decision = {
-  source: "aicc" | "tactic" | "local" | "fallback";
+export type Call = {
   reason?: string;
   callMs?: number;
   model?: string;
   providerTag?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
+};
+
+export type Decision = Call & {
+  source: "aicc" | "tactic" | "local" | "fallback";
+  autoTactics?: false;
+  loop?: Loop;
   requested?: string;
   requestedProvider?: string;
   groupTag?: string;
   planned?: string;
   plannedProvider?: string;
   routeMs?: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  reasoningTokens?: number;
   intent?: string;
-  totalTokens?: number;
 };
 
 function request(
@@ -151,17 +157,10 @@ function count(value?: number) {
 
 export type Choice = { point: number; ai: Decision };
 
-async function ask(
-  room: Room,
-  chat: Chat,
-  choices: number[],
-  start: number,
-  target?: Target,
-): Promise<Choice> {
-  const point = choices[0];
-  const ai: Decision = { source: "fallback" };
+async function measured(chat: Chat, input: Parameters<Chat>[0], ai: Call) {
+  const start = performance.now();
   try {
-    const result = await chat(request(room, choices, target));
+    const result = await chat(input);
     const usage = result.usage;
     ai.inputTokens = count(usage?.input_tokens);
     ai.outputTokens = count(usage?.output_tokens);
@@ -175,11 +174,49 @@ async function ask(
       ai.reason = result.status === "running"
         ? "running"
         : reason(result.error);
-      return { point, ai };
     }
-    const text = result.message?.content.filter((c) => c.type === "text").map(
-      (c) => c.text,
-    ).join("");
+    return result;
+  } catch (error) {
+    ai.reason = reason(error);
+    throw error;
+  } finally {
+    ai.callMs = Math.round((performance.now() - start) * 100) / 100;
+  }
+}
+
+function summarize(ai: Decision, loop: Loop) {
+  ai.loop = structuredClone(loop);
+  const last = loop.calls.at(-1);
+  ai.model = last?.model;
+  ai.providerTag = last?.providerTag;
+  for (const key of ["inputTokens", "outputTokens", "reasoningTokens", "totalTokens"] as const) {
+    const known = loop.calls.flatMap((call) => call[key] ?? []);
+    if (known.length) ai[key] = known.reduce((sum, n) => sum + n, 0);
+  }
+}
+
+async function ask(
+  room: Room, chat: Chat, choices: number[], start: number, target?: Target,
+  loop?: Loop, signal?: AbortSignal,
+): Promise<Choice> {
+  const point = choices[0];
+  const ai: Decision = { source: "fallback" };
+  try {
+    const input = request(room, choices, target);
+    let text: string | undefined;
+    if (loop) {
+      text = await runPine(input, room.moves, choices, (q) => {
+        const call: Call = {};
+        loop.calls.push(call);
+        return measured(chat, q, call);
+      }, loop, signal!);
+    } else {
+      const result = await measured(chat, input, ai);
+      if (ai.reason) return { point, ai };
+      text = result.message?.content.filter((c) => c.type === "text").map(
+        (c) => c.text,
+      ).join("");
+    }
     let answer;
     try {
       answer = JSON.parse(text ?? "");
@@ -188,7 +225,7 @@ async function ask(
       return { point, ai };
     }
     if (
-      !choices.includes(answer?.point) ||
+      !choices.includes(answer?.point) || (loop && !intentions.includes(answer?.intent)) ||
       Object.keys(answer).some((k) => k !== "point" && k !== "intent")
     ) {
       ai.reason = "invalid_move";
@@ -198,9 +235,12 @@ async function ask(
     if (intentions.includes(answer.intent)) ai.intent = answer.intent;
     return { point: answer.point, ai };
   } catch (error) {
-    ai.reason = reason(error);
+    ai.reason = loop
+      ? loop.calls.at(-1)?.reason ?? (signal?.aborted ? "interrupted" : loop.error ?? "loop_failed")
+      : reason(error);
     return { point, ai };
   } finally {
+    if (loop) summarize(ai, loop);
     ai.callMs = Math.round((performance.now() - start) * 100) / 100;
   }
 }
@@ -212,22 +252,30 @@ export async function decide(
   timeoutMs = 15000,
   onLate?: (answer: Choice) => void,
   target?: Target,
+  progress?: Loop,
 ): Promise<Choice> {
-  const { choices, tactic } = shortlist(room.moves);
+  const { choices, tactic } = shortlist(room.moves, room.autoTactics);
   const point = choices[0];
   if (tactic) return { point, ai: { source: "tactic", reason: tactic } };
-  if (!chat) return { point, ai: { source: "local" } };
+  const mode = room.autoTactics === false ? { autoTactics: false as const } : {};
+  if (!chat) return { point, ai: { source: "local", ...mode } };
   const start = performance.now();
   const interrupted = Promise.withResolvers<"timeout" | "cancelled">();
-  const cancel = () => interrupted.resolve("cancelled");
+  const loop = room.guest === pine ? progress ?? { calls: [], tools: [] } : undefined;
+  const controller = loop && new AbortController();
+  const stop = (why: "timeout" | "cancelled") => {
+    interrupted.resolve(why);
+    controller?.abort();
+  };
+  const cancel = () => stop("cancelled");
   signal?.throwIfAborted();
   signal?.addEventListener("abort", cancel, { once: true });
   const timer = timeoutMs === 0
     ? undefined
-    : setTimeout(() => interrupted.resolve("timeout"), timeoutMs);
+    : setTimeout(() => stop("timeout"), timeoutMs);
   try {
-    const selected = selection(target);
-    const pending = ask(room, chat, choices, start, target);
+    const selected = { ...selection(target), ...mode };
+    const pending = ask(room, chat, choices, start, target, loop, controller?.signal);
     const result = await Promise.race([pending, interrupted.promise]);
     if (typeof result !== "string") {
       Object.assign(result.ai, selected);
@@ -238,15 +286,14 @@ export async function decide(
         console.warn("迟到的 AI 用量未保存")
       );
     }
-    return {
-      point,
-      ai: {
-        source: "fallback",
-        ...selected,
-        reason: result,
-        callMs: Math.round((performance.now() - start) * 100) / 100,
-      },
+    const ai: Decision = {
+      source: "fallback",
+      ...selected,
+      reason: result,
+      callMs: Math.round((performance.now() - start) * 100) / 100,
     };
+    if (loop) summarize(ai, loop);
+    return { point, ai };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);

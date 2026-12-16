@@ -1,3 +1,4 @@
+import type { Chat } from "../app/ai.ts";
 import { listen } from "../app/server.ts";
 import { development } from "../dev.ts";
 import { delay } from "./support.ts";
@@ -49,11 +50,25 @@ const installed = listen(
       issue: () => {
         throw Error("unexpected invite");
       },
-      async chat(q) {
-        const input = q.messages[0].content[0];
+      async chat(q): ReturnType<Chat> {
+        if (q.tools?.length) {
+          await delay(400);
+          return {
+            status: "succeeded",
+            task_id: "private-task",
+            usage: { input_tokens: 80, output_tokens: 25, reasoning_tokens: 5 },
+            message: { role: "assistant", content: [
+              { type: "tool_use", name: "compare_moves", args: { points: [97, 111, 113, 127] }, call_id: "private-call" },
+              { type: "tool_use", name: "simulate_reply", args: { point: 97, reply: 111 }, call_id: "private-line" },
+            ] },
+            route_trace: { attempts: [], final_model: "test-model:reasoning-low@private-provider" },
+          };
+        }
+        const followup = q.messages.at(-1)?.role === "tool";
+        const input = q.messages.find((m) => m.role === "user")!.content[0];
         if (input.type !== "text") throw Error();
         const { moves, choices } = JSON.parse(input.text.split("\n").at(-1)!);
-        await delay(moves.length === 7 ? 15500 : 550);
+        await delay(followup ? 2200 : moves.length === 7 ? 15500 : 550);
         if (moves.length === 3) throw { code: "quota_exhausted" };
         return {
           status: "succeeded",

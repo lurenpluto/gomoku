@@ -110,10 +110,11 @@ export async function connect() {
     listModels: () => buckyos.getAiccClient().listModels({ view: "use" }),
     routing: {
       list: () => buckyos.getAiccClient().listRoutingGroups(),
-      async resolve(group) {
+      async resolve(group, tools) {
         const result = await buckyos.getAiccClient().routeResolve({
           api_type: "llm",
           ...chatRoute,
+          ...(tools && { requirements: { ...chatRoute.requirements, tool_call: true } }),
           route_group: group,
           estimated_output_tokens: outputLimit,
         });

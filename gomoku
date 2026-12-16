@@ -5,7 +5,7 @@ root="${BUCKYOS_ROOT:-/opt/buckyos}"
 export BUCKYOS_TOOL_ROOT="${BUCKYOS_TOOL_ROOT:-$root/libexec/buckyos-tool}"
 deno="$BUCKYOS_TOOL_ROOT/runtime/deno"
 cli="$root/bin/buckyos"
-if [ ! -f app/sdk/node.mjs ] || [ ! -f app/sdk/app-frame.mjs ] || [ ! -f .local/types/node.d.ts ] || [ ! -f app/sdk/gomoku-build.json ] || [ dapp_meta/app.json -nt app/sdk/gomoku-build.json ] || [ prepare.mjs -nt app/sdk/gomoku-build.json ] || [ "${1:-}" = pack ]; then node prepare.mjs; fi
+if [ ! -f app/sdk/node.mjs ] || [ ! -f app/sdk/xllm.mjs ] || [ ! -f app/sdk/app-frame.mjs ] || [ ! -f .local/types/node.d.ts ] || [ ! -f app/sdk/gomoku-build.json ] || [ dapp_meta/app.json -nt app/sdk/gomoku-build.json ] || [ prepare.mjs -nt app/sdk/gomoku-build.json ] || [ "${1:-}" = pack ]; then node prepare.mjs; fi
 case "${1:-dev}" in
   dev) umask 077; exec "$deno" run --allow-env --allow-net="127.0.0.1:3180,${GOMOKU_HOST:-127.0.0.1}:${GOMOKU_PORT:-8777}" --allow-read=app,.local --allow-write=.local dev.ts ;;
   check)
@@ -19,7 +19,10 @@ case "${1:-dev}" in
     exec node tests/browser.mjs ;;
   agent-probe)
     node tests/agent-embed.mjs
-    exec node tests/agent-play.mjs ;;
+    node tests/agent-play.mjs
+    exec node tests/away-play.mjs ;;
+  away-probe)
+    exec node tests/away-play.mjs ;;
   skill)
     export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797235200}"
     "$cli" pikg doctor skill/dapp_meta | node -e 'const d=JSON.parse(require("fs").readFileSync(0));const lint=d.data?.checks?.find(x=>x.name==="skill_lint");console.log(lint||d.error);if(!d.data?.healthy||lint?.status!=="ok")process.exit(1)'
@@ -33,5 +36,5 @@ case "${1:-dev}" in
     "$cli" pikg pack dapp_dist
     "$cli" pikg info "dapp_dist/$(node -p 'require("./dapp_meta/pikg.json").pikg_file')"
     node tests/package.mjs ;;
-  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|skill|pack]"; exit 2 ;;
+  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|away-probe|skill|pack]"; exit 2 ;;
 esac

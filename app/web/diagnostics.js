@@ -75,6 +75,7 @@ export function closeLog() {
 
 export function openLog(state) {
   room = {
+    xllm: state.xllm,
     game: state.id.replaceAll("-", "").slice(0, 16),
     seat: state.me,
     expires: state.expires,
@@ -111,7 +112,7 @@ export function aiLabel(ai) {
     ? " · " + Math.round(ai.callMs) + " ms"
     : "";
   if (ai.source === "aicc") {
-    return "AICC 选点" + time +
+    return (ai.loop ? "松间棋手 · " + ai.loop.calls.length + " 次请求" : "AICC 选点") + time +
       (changedRoute(ai, ai) ? " · 实际路由与预检不同" : "");
   }
   if (ai.source === "tactic") {
@@ -131,6 +132,9 @@ export function aiLabel(ai) {
     interrupted: "服务中断",
     invalid_json: "响应格式错误",
     invalid_move: "无效落点",
+    loop_limit: "超出本手调用限制",
+    invalid_tool: "无效的战术查询",
+    loop_failed: "棋手未完成选点",
     running: "模型未完成",
     no_provider_available: "无可用服务",
     no_candidate_model: "无匹配模型",
@@ -172,11 +176,12 @@ let agentStats;
 export function syncAgentStats(agent) {
   if (!agent) return;
   const { results, waitMs, pending } = agent;
+  const quota = agent.challenge ?? agent.away;
   agentStats = {
-    ...(agent.challenge && { sends: {
-      used: agent.challenge.used,
-      limit: agent.challenge.limit,
-    } }),
+    ...(quota && { sends: { used: quota.used, limit: quota.limit } }),
+    ...(agent.away && {
+      responding: { game: agent.away.board.replaceAll("-", "").slice(0, 16), imported: agent.away.imported },
+    }),
     skill: agent.skill,
     waitMs,
     pending: pending && {
@@ -188,7 +193,7 @@ export function syncAgentStats(agent) {
       { source, via, attempt, elapsedMs, deliveryMs, reason, skill },
       index,
     ) => ({
-      ply: 2 * (index + 1),
+      ply: 2 * (index + 1 + (agent.away?.imported ?? 0)),
       skill,
       source,
       via,
@@ -233,16 +238,21 @@ function summarizeAI() {
   $("aiSummary").hidden = !samples.length;
   if (!samples.length) return;
   const calls = samples.filter((a) => Number.isFinite(a.callMs));
-  const reported = calls.map((a) => a.late ?? a).filter((a) =>
+  const requests = calls.flatMap((a) => (a.late ?? a).loop?.calls ?? [a.late ?? a]);
+  const reported = requests.filter((a) =>
     Number.isFinite(a.totalTokens)
   );
   const tokens = reported.reduce((sum, a) => sum + a.totalTokens, 0);
   const count = (source) => samples.filter((a) => a.source === source).length;
   const notes = [
-    "AICC 选点 " + count("aicc") + " / " + calls.length + " 次",
+    calls.some((a) => a.loop)
+      ? "松间棋手选点 " + count("aicc") + " 手 · " + requests.length + " 次模型请求"
+      : "AICC 选点 " + count("aicc") + " / " + calls.length + " 次",
     "规则 " + count("tactic") + " 手",
     "接管 " + count("fallback") + " 手",
   ];
+  const manual = samples.filter((a) => a.autoTactics === false).length;
+  if (manual) notes.push("战术接管关闭 " + manual + " 手");
   if (count("local")) notes.push("本地 " + count("local") + " 手");
   if (calls.length) {
     notes.push(
@@ -312,6 +322,7 @@ function inspect(item, button) {
         (ai.requested === reply.model ? "指定 " : "实际 ") + reply.model,
       );
     }
+    if (reply.loop) notes.push("xLLM · 模型 " + reply.loop.calls.length + " 次 · 工具 " + reply.loop.tools.length + " 次");
     if (ai.late) notes.push("迟到回复 " + reply.callMs + " ms，未采用");
     if (ai.source === "fallback") notes.push(ai.reason);
     if (Number.isFinite(ai.callMs)) {
@@ -380,7 +391,8 @@ $("clearLog").onclick = () => {
 
 export function downloadLog(environment, revision, mode, appVersion) {
   const data = {
-    schemaVersion: 2,
+    schemaVersion: room?.xllm ? 3 : 2,
+    ...(room?.xllm && { engine: "xllm" }),
     appVersion,
     exportedAt: new Date().toISOString(),
     environment,

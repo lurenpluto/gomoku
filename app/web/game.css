@@ -113,6 +113,13 @@ header {
   gap: 14px;
   font: 600 26px/1.2 var(--serif);
   letter-spacing: .095em;
+  white-space: nowrap;
+}
+.brand #appVersion {
+  color: var(--muted);
+  font: 500 12px/1.2 system-ui;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .04em;
 }
 .brand small {
   font: 500 12px/1.2 system-ui;
@@ -599,6 +606,34 @@ select {
   width: 16px;
   height: 16px;
 }
+#aiPlayers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0 17px;
+}
+#aiPlayers button {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid #afbea939;
+  color: #e3e9de;
+  background: #102e2d;
+  font-size: 15px;
+  font-weight: 600;
+}
+#aiPlayers span {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+}
+#aiPlayers [aria-pressed=true] {
+  border-color: var(--gold);
+  color: var(--gold);
+  background: #273e32;
+}
 #aiInfo {
   color: #c0d4c8;
   line-height: 1.7;
@@ -993,6 +1028,19 @@ dialog form {
     display: none;
   }
 }
+@media (max-width:660px) {
+  .brand {
+    display: grid;
+    grid-template-columns: auto max-content;
+    row-gap: 2px;
+  }
+  .brand img {
+    grid-row: 1 / 3;
+  }
+  .brand #appVersion {
+    font-size: 11px;
+  }
+}
 @media (hover:none) {
   .cells .vacant:hover:before {
     opacity: 0;
@@ -1118,6 +1166,36 @@ dialog form {
   overflow-wrap: anywhere;
   margin: 0;
   color: var(--muted);
+}
+#autoTactics {
+  appearance: none;
+  justify-self: end;
+  cursor: pointer;
+  width: 44px;
+  height: 26px;
+  padding: 3px;
+  margin: 0;
+  border-radius: 16px;
+  background: #34504e;
+}
+#autoTactics::before {
+  content: "";
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #f5f1e6;
+}
+#autoTactics:checked {
+  background: var(--gold);
+}
+#autoTactics:checked::before {
+  transform: translateX(18px);
+  background: #112e2c;
+}
+#autoTactics:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
 }
 .modelHeader, .reportTools, #modelRows article > div, #telemetry .modelHeader h3 {
   display: flex;
@@ -1343,6 +1421,22 @@ dialog form {
   display: block;
   font-weight: 500;
 }
+#steps .evaluations {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 5px;
+}
+#steps .evaluations span {
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: #0b2423;
+  font-variant-numeric: tabular-nums;
+}
+#steps .evaluations strong {
+  color: var(--gold);
+  margin-right: 7px;
+}
 #steps span, #usageNote {
   font-size: 12px;
   color: #b5c7bb;
@@ -1475,6 +1569,31 @@ dialog form {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+#delegate {
+  margin: 0 0 12px;
+  height: 42px;
+  font-size: 14px;
+}
+#awayNote {
+  color: var(--gold);
+  overflow-wrap: anywhere;
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+#pairAgent p {
+  margin: 12px 0;
+  line-height: 1.65;
+}
+#awayAddress {
+  margin: 8px 0 0;
+}
+#pairError {
+  color: #efbea6;
+}
+#pairError:empty {
+  display: none;
 }
 #agentSetup {
   display: grid;

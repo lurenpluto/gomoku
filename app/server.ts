@@ -1,8 +1,10 @@
 import {
   type Actor,
+  awayBlack,
   agentSeat,
   type Command,
   computer,
+  pine,
   create,
   isComputer,
   join,
@@ -22,6 +24,7 @@ import {
   shortlist,
   type Target,
 } from "./ai.ts";
+import type { Loop } from "./xllm.ts";
 import { catalog, groupCatalog, modelInfo, type Routing } from "./models.ts";
 import {
   type AgentResult,
@@ -33,6 +36,7 @@ import {
   skillVersion,
   usesSkill,
 } from "./agent.ts";
+import { awayGame, importBoard, mirror } from "./away.ts";
 import { watchMoves } from "./agent-watch.ts";
 import type { Notifications } from "./kernel.ts";
 import build from "./sdk/gomoku-build.json" with { type: "json" };
@@ -73,6 +77,7 @@ type Player = { identity: Actor; auth: () => Promise<Actor>; room: string };
 const files: Record<string, string> = {
   "index.html": "text/html;charset=utf-8",
   "game.js": "text/javascript;charset=utf-8",
+  "away.js": "text/javascript;charset=utf-8",
   "agent.js": "text/javascript;charset=utf-8",
   "diagnostics.js": "text/javascript;charset=utf-8",
   "turns.js": "text/javascript;charset=utf-8",
@@ -140,12 +145,12 @@ async function within<T>(operation: Promise<T>, timeoutMs: number) {
   }
 }
 
-async function checkGroup(routing: Routing, id: string): Promise<Target> {
+async function checkGroup(routing: Routing, id: string, tools: boolean): Promise<Target> {
   const start = performance.now();
   const { entries } = await groupCatalog(routing);
   const entry = entries.get(id);
   if (!entry) throw new Problem(400, "策略组已变更或不可用，请刷新并重新选择");
-  const planned = await routing.resolve(entry.group);
+  const planned = await routing.resolve(entry.group, tools);
   if (
     !modelInfo(planned)?.providerTag ||
     (entry.configured && entry.configured !== planned)
@@ -177,9 +182,9 @@ export function makeApp(options: Options) {
   let closed = false;
   const thinking = new Map<
     string,
-    { controller: AbortController; selection: ReturnType<typeof selection> }
+    { controller: AbortController; selection: ReturnType<typeof selection>; loop?: Loop }
   >();
-  let allowed = new Map<string, string>();
+  let allowed: ReturnType<typeof catalog> | undefined;
   let listing: Promise<ReturnType<typeof catalog>> | undefined;
   const checks = new Set<Check>();
   const purge = setInterval(() => {
@@ -291,7 +296,8 @@ export function makeApp(options: Options) {
       thinking.has(id)
     ) return;
     const controller = new AbortController();
-    thinking.set(id, { controller, selection: selection(target) });
+    const loop = room.guest === pine ? { calls: [], tools: [] } : undefined;
+    thinking.set(id, { controller, selection: selection(target), loop });
     const expiry = setTimeout(
       () => controller.abort(),
       Math.max(0, room.expires - Date.now()),
@@ -308,6 +314,7 @@ export function makeApp(options: Options) {
           }
         },
         target,
+        loop,
       );
       if (controller.signal.aborted) return;
       if (recover && ai.source === "local") {
@@ -378,7 +385,7 @@ export function makeApp(options: Options) {
       throw new Problem(409, "棋局已更新，请重新确认");
     }
     try {
-      return await within(checkGroup(platform.routing, input.aiGroup), 5000);
+      return await within(checkGroup(platform.routing, input.aiGroup, room.guest === pine), 5000);
     } catch (error) {
       if (error instanceof Problem) throw error;
       throw new Problem(503, "无法核对策略组，请稍后重试或在设置中更换");
@@ -388,7 +395,7 @@ export function makeApp(options: Options) {
   function command(
     id: string,
     identity: Actor,
-    input: Command,
+    action: Command | ((room: Room) => Command),
     transport: MoveTrace["transport"],
     verification: Verification | { ai: Decision } | { agent: AgentResult },
     start: number,
@@ -399,6 +406,7 @@ export function makeApp(options: Options) {
     if (identity.expires && identity.expires <= Date.now()) {
       throw new Problem(401, "请刷新登录");
     }
+    const input = typeof action === "function" ? action(room) : action;
     let waitMs;
     if (isComputer(room) && identity !== computer && input?.type === "move") {
       waitMs = input.aiWaitMs === undefined ? 15000 : input.aiWaitMs;
@@ -406,9 +414,12 @@ export function makeApp(options: Options) {
         throw new Problem(400, "无效的 AI 等待上限");
       }
       if (input.aiModel !== undefined) {
-        const exact = allowed.get(input.aiModel);
+        const exact = allowed?.entries.get(input.aiModel);
         if (!exact) {
           throw new Problem(400, "模型不可用，请在设置中刷新或选择跟随系统");
+        }
+        if (room.guest === pine && allowed?.models.find((m) => m.id === input.aiModel)?.tools === false) {
+          throw new Problem(400, "该模型不支持工具调用，请切换模型或使用系统 AI");
         }
         target = { exact };
       }
@@ -562,7 +573,7 @@ export function makeApp(options: Options) {
       return reply(result);
     }
     const match =
-      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis|agent))?$/
+      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis|agent|sync))?$/
         .exec(
           path,
         );
@@ -623,10 +634,10 @@ export function makeApp(options: Options) {
           () => listing = undefined,
         );
         const result = await listing;
-        allowed = result.entries;
+        allowed = result;
         return reply({ models: result.models });
       } catch {
-        allowed.clear();
+        allowed = undefined;
         throw new Problem(503, "暂时无法读取模型，请刷新或使用跟随系统");
       }
     }
@@ -643,6 +654,9 @@ export function makeApp(options: Options) {
         opponent = "friend",
         agentId,
         sendLimit,
+        origin,
+        board,
+        history = [],
         skill = false,
         waitMs = 120000,
         undoLimit,
@@ -650,11 +664,12 @@ export function makeApp(options: Options) {
       if (typeof did !== "string") throw new Problem(400, "无效的 DID");
       const targetDid = did.trim();
       const challenge = opponent === "challenge";
-      if (opponent !== "friend" && opponent !== "ai" && opponent !== "agent" && !challenge) {
+      const away = opponent === "away" ? awayGame(origin, board, sendLimit) : undefined;
+      if (opponent !== "friend" && opponent !== "ai" && opponent !== "xllm" && opponent !== "agent" && !challenge && !away) {
         throw new Problem(400, "无效的对手");
       }
       let room = create(identity.id, undoLimit);
-      if (opponent === "agent" || challenge) {
+      if (opponent === "agent" || challenge || away) {
         if (challenge && (!targetDid || ![10, 30, 60, 120].includes(sendLimit))) {
           throw new Problem(400, "请指定好友 DID 和本局发送上限");
         }
@@ -671,14 +686,27 @@ export function makeApp(options: Options) {
         }
         if (skill) skillOwner(bridge.bucketId);
         const existing = rooms.activeAgents().find((game) =>
-          game.host === identity.id && game.agent?.opponent.id === selected.id
+          game.host === identity.id && (game.agent?.opponent.id === selected.id ||
+            (away && game.agent?.away?.origin === away.origin && game.agent.away.board === away.board))
         );
         if (existing) {
           const current = existing.agent?.challenge;
+          const paired = existing.agent?.away;
+          if (away && !current && !paired) {
+            throw new Problem(409, "该棋手正在本区独立对局 " + existing.id.slice(0, 6) +
+              "。请换棋手，或在本区「我的对局」结束该局后重试。请保留好友棋盘。");
+          }
           if (
+            !!away !== !!paired ||
+            (away && (paired?.origin !== away.origin ||
+              paired.board !== away.board || existing.agent?.opponent.id !== selected.id)) ||
             challenge !== !!current ||
             (current && (current.did !== targetDid || !existing.invitation))
           ) throw new Problem(409, "该棋手已有对局，请从“我的对局”继续或结束原局");
+          if (paired && (paired.limit - paired.used > sendLimit ||
+            waitMs !== existing.agent?.waitMs || !!existing.agent?.skill !== skill)) {
+            throw new Problem(409, "已有应战的规则或授权不同，请在本区“我的对局”停止原应战后重试");
+          }
           return reply({
             state: rooms.state(existing, identity),
             source: "resume",
@@ -686,6 +714,7 @@ export function makeApp(options: Options) {
         }
         room.agent = {
           opponent: selected,
+          ...(away && { away }),
           ...(challenge && { challenge: { did: targetDid, limit: sendLimit, used: 0 } }),
           waitMs,
           sequence: 0,
@@ -695,11 +724,13 @@ export function makeApp(options: Options) {
         if (challenge) room = await invite(platform, rooms, room, targetDid);
         else {
           join(room, agentSeat.id);
+          if (away) importBoard(room, history);
           rooms.put(room);
         }
-      } else if (opponent === "ai") {
+      } else if (opponent === "ai" || opponent === "xllm") {
+        if (opponent === "xllm" && !platform) throw new Problem(400, "松间棋手需要 BuckyOS AI 服务");
         if (did) throw new Problem(400, "AI 对局不接受好友 DID");
-        join(room, computer.id);
+        join(room, opponent === "xllm" ? pine : computer.id);
         rooms.put(room);
       } else if (platform) {
         room = await invite(platform, rooms, room, targetDid);
@@ -728,6 +759,15 @@ export function makeApp(options: Options) {
     }
     const authorized = rooms.get(id);
     seat(authorized, identity);
+    if (post && action === "sync") {
+      if (!identity.owner || !authorized.agent?.away) {
+        throw new Problem(403, "仅限应战的安装账号");
+      }
+      const snapshot = await body(req);
+      const room = command(id, awayBlack, (current) => mirror(current, snapshot),
+        "http", verification, start);
+      return reply({ state: rooms.state(room, identity), source: "snapshot" });
+    }
     if (action === "agent") {
       if (!post || !identity.owner || !bridge || !authorized.agent) {
         throw new Problem(403, "仅限本局房主");
@@ -741,7 +781,7 @@ export function makeApp(options: Options) {
       ) {
         throw new Problem(409, "该手已更新，请查看当前棋盘");
       }
-      const { challenge } = game;
+      const challenge = game.challenge ?? game.away;
       if (op === "extend") {
         if (!challenge || challenge.used < challenge.limit || previousLimit !== challenge.limit) {
           throw new Problem(409, "本局发送额度已变化");
@@ -753,7 +793,7 @@ export function makeApp(options: Options) {
         return reply({ state: rooms.state(room, identity), source: "snapshot" });
       }
       if (op === "local") {
-        if (challenge) throw new Problem(403, "好友挑战只接受所选 Agent 的回传");
+        if (challenge) throw new Problem(403, "对战授权只接受所选 Agent 的回传");
         const moved = agentMove(
           room,
           shortlist(room.moves).choices[0],
@@ -773,7 +813,7 @@ export function makeApp(options: Options) {
         });
       }
       if (challenge && challenge.used >= challenge.limit) {
-        throw new Problem(409, "本局发送次数已用完，请房主追加授权或结束对局");
+        throw new Problem(409, "本局发送次数已用完，请追加授权或结束对局");
       }
       if (op === "retry") {
         if (!game.pending.sent) throw new Problem(409, "尚未发送");
@@ -805,7 +845,12 @@ export function makeApp(options: Options) {
       }));
       const active = thinking.get(id);
       const current = active && !authorized.winner
-        ? { ...shortlist(authorized.moves), ...active.selection }
+        ? {
+          ...shortlist(authorized.moves, authorized.autoTactics),
+          autoTactics: authorized.autoTactics,
+          ...active.selection,
+          loop: active.loop,
+        }
         : undefined;
       return reply({
         analysis: { revision: authorized.revision, turns, current },

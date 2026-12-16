@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Choice, Client, Decision } from "./ai.ts";
+import type { Call, Choice, Client, Decision } from "./ai.ts";
 import type { Room } from "./game.ts";
 
 const digest = (text: string) =>
@@ -34,10 +34,12 @@ export function catalog(value: unknown) {
     if (!info?.providerTag) continue;
     const id = digest(exact);
     if (entries.has(id)) continue;
+    const tools = typeof row.capabilities.tool_call === "boolean" ? row.capabilities.tool_call : undefined;
     entries.set(id, exact);
     const profile = row.provider_profile_id;
     models.push({
       id,
+      tools,
       ...info,
       profile:
         typeof profile === "string" && /^[a-zA-Z0-9._-]{1,64}$/.test(profile)
@@ -50,7 +52,7 @@ export function catalog(value: unknown) {
 
 export type Routing = {
   list: Client["listRoutingGroups"];
-  resolve: (id: string) => Promise<string>;
+  resolve: (id: string, tools?: boolean) => Promise<string>;
 };
 
 export async function groupCatalog(routing: Routing) {
@@ -81,8 +83,10 @@ type Match = {
   turns: Sample[];
 };
 
-function group(result: Decision, original: Decision) {
+function group(result: Call, original: Decision) {
   return {
+    ...(original.loop && { xllm: true }),
+    ...(original.autoTactics === false && { autoTactics: false }),
     model: result.model,
     requested: !result.model ? original.requested : undefined,
     groupTag: !result.model ? original.groupTag : undefined,
@@ -113,7 +117,8 @@ export function compareModels(matches: Iterable<Match>) {
     const played = new Set<string>();
     let clean = !room.resigned && room.winner !== "ended" &&
       !room.rules.undos.length &&
-      turns.length === Math.floor(room.moves.length / 2);
+      turns.length === Math.floor(room.moves.length / 2) &&
+      turns.every(({ ai }) => ai.autoTactics === turns[0].ai.autoTactics);
     for (const { ai, late } of turns) {
       if (ai.source === "tactic") {
         tactics++;
@@ -121,43 +126,47 @@ export function compareModels(matches: Iterable<Match>) {
       }
       if (ai.source !== "aicc" || !ai.model) clean = false;
       if (ai.callMs === undefined) continue;
-      const result = late?.ai ?? ai;
-      const key = JSON.stringify(
-        result.model ? [result.model, result.providerTag] : [
-          null,
-          ai.requested,
-          ai.requestedProvider,
-          ai.groupTag,
-          ai.planned,
-          ai.plannedProvider,
-        ],
-      );
-      const row = groups.get(key) ?? group(result, ai);
-      groups.set(key, row);
-      if (!played.has(key)) row.games++;
-      played.add(key);
-      calls++;
-      row.calls++;
-      if (ai.source === "aicc") row.adopted++;
-      if (ai.reason === "timeout") row.timeouts++;
-      if (ai.source === "fallback" && ai.reason) {
-        row.failures[ai.reason] = (row.failures[ai.reason] ?? 0) + 1;
-      }
-      if (late) row.late++;
-      if (
-        result.callMs !== undefined && result.model &&
-        (result.source === "aicc" || result.reason === "invalid_json" ||
-          result.reason === "invalid_move")
-      ) {
-        row.times.push(result.callMs);
-      }
-      if (result.totalTokens !== undefined) {
-        row.usage++;
-        row.tokens = (row.tokens ?? 0) + result.totalTokens;
-      }
-      for (const key of ["input", "output", "reasoning"] as const) {
-        const n = result[`${key}Tokens`];
-        if (n !== undefined) row[key] = (row[key] ?? 0) + n;
+      const outcome = late?.ai ?? ai;
+      const requests = outcome.loop?.calls ?? [outcome];
+      for (const [index, result] of requests.entries()) {
+        const last = index === requests.length - 1;
+        if (!result.model) clean = false;
+        const key = JSON.stringify([
+          !!ai.loop,
+          ai.autoTactics !== false,
+          ...(result.model ? [result.model, result.providerTag] : [
+            null, ai.requested, ai.requestedProvider, ai.groupTag, ai.planned, ai.plannedProvider,
+          ]),
+        ]);
+        const row = groups.get(key) ?? group(result, ai);
+        groups.set(key, row);
+        if (!played.has(key)) row.games++;
+        played.add(key);
+        calls++;
+        row.calls++;
+        if (last) {
+          if (ai.source === "aicc") row.adopted++;
+          if (ai.reason === "timeout") row.timeouts++;
+          if (ai.source === "fallback" && ai.reason) {
+            row.failures[ai.reason] = (row.failures[ai.reason] ?? 0) + 1;
+          }
+          if (late) row.late++;
+        }
+        if (
+          result.callMs !== undefined && result.model &&
+          (!last || outcome.source === "aicc" || outcome.reason === "invalid_json" ||
+            outcome.reason === "invalid_move" || outcome.loop && !result.reason)
+        ) {
+          row.times.push(result.callMs);
+        }
+        if (result.totalTokens !== undefined) {
+          row.usage++;
+          row.tokens = (row.tokens ?? 0) + result.totalTokens;
+        }
+        for (const key of ["input", "output", "reasoning"] as const) {
+          const n = result[`${key}Tokens`];
+          if (n !== undefined) row[key] = (row[key] ?? 0) + n;
+        }
       }
     }
     if (played.size) games++;

@@ -20,6 +20,8 @@ export type Actor = {
   expires?: number;
 };
 export const computer: Actor = { id: "system:aicc", owner: false };
+export const pine = "system:xllm";
+export const awayBlack: Actor = { id: "system:away-black", owner: false };
 export const agentSeat: Actor = { id: "system:agent", owner: false };
 type Undo = {
   color: Color;
@@ -53,6 +55,8 @@ function undoCount(room: Room, color: Seat) {
 export type Room = {
   rules: Rules;
   agent?: AgentGame;
+  autoTactics?: false;
+  assisted?: boolean;
   id: string;
   host: string;
   guest: string | null;
@@ -97,15 +101,16 @@ export function sameSecret(expected: string, value: unknown) {
 }
 
 export function isComputer(room: Room) {
-  return room.guest === computer.id;
+  return room.guest === computer.id || room.guest === pine;
 }
 
 function occupiedSeat(room: Room, player: Actor): Seat | undefined {
   const challenge = room.agent?.challenge;
-  if (player.owner && room.host === player.id) return challenge ? "host" : "black";
+  if (player.owner && room.host === player.id) return challenge || room.agent?.away ? "host" : "black";
   if (isComputer(room)) return player === computer ? "white" : undefined;
   if (room.agent) {
     if (player === agentSeat) return "white";
+    if (room.agent.away && player === awayBlack) return "black";
     if (
       challenge && !player.owner && room.share && room.share === player.share &&
       player.id === challenge.did && room.guest === player.id
@@ -174,9 +179,11 @@ export function view(room: Room, player: Actor) {
     expires,
     waiting,
     turn,
-    ...(isComputer(room) && { ai: true }),
+    ...(isComputer(room) && { ai: true, ...(room.guest === pine && { xllm: true }) }),
     ...(room.agent && player.owner && { agent: room.agent }),
     ...(room.agent?.challenge && { challenge: challengeState(room) }),
+    ...(room.assisted && { assisted: true }),
+    ...(me === "white" && player.share && { myDid: player.id }),
     invitation: waiting && player.owner ? room.invitation : undefined,
   };
 }
@@ -210,8 +217,10 @@ export type Command = {
   revision: number;
   point?: number;
   aiWaitMs?: number;
+  autoTactics?: boolean;
   aiModel?: string;
   aiGroup?: string;
+  assisted?: boolean;
 };
 export function play(room: Room, player: Actor, input: Command) {
   const me = seat(room, player);
@@ -224,6 +233,14 @@ export function play(room: Room, player: Actor, input: Command) {
   if (me === "host" && input.type !== "end") {
     throw new Problem(403, "房主只管理挑战，不能替棋手操作");
   }
+  if (input.autoTactics !== undefined && (
+    typeof input.autoTactics !== "boolean" || input.type !== "move" ||
+    me !== "black" || !isComputer(room)
+  )) throw new Problem(400, "本地战术接管仅适用于人机对战的黑棋落子");
+  if (input.assisted !== undefined && (
+    input.assisted !== true || input.type !== "move" || me !== "white" ||
+    !player.share || room.agent || isComputer(room)
+  )) throw new Problem(400, "只有好友白棋可以标记 Agent 代下");
   if (room.agent?.challenge && player !== agentSeat) {
     const allowed = input.type === "move" ? ["type", "revision", "point"] : ["type", "revision"];
     if (Object.keys(input).some((key) => !allowed.includes(key))) {
@@ -240,13 +257,17 @@ export function play(room: Room, player: Actor, input: Command) {
       throw new Problem(409, "没有可撤回的落子或悔棋次数已用完");
     }
     room.moves.length -= count;
+    delete room.assisted;
     room.rules.undos.push({
       color: me,
       revision: room.revision + 1,
       keep: room.moves.length,
     });
     if (room.agent) {
-      room.agent.results.length = Math.floor(room.moves.length / 2);
+      const white = Math.floor(room.moves.length / 2);
+      const away = room.agent.away;
+      if (away) away.imported = Math.min(away.imported, white);
+      room.agent.results.length = white - (away?.imported ?? 0);
     }
   } else if (input.type === "resign") {
     room.resigned = true;
@@ -260,11 +281,14 @@ export function play(room: Room, player: Actor, input: Command) {
       throw new Problem(400, "落子位置超出棋盘");
     }
     if (room.moves.includes(p)) throw new Problem(409, "此处已有棋子");
+    if (me === "white") room.assisted = input.assisted;
     room.moves.push(p);
     room.line = five(room.moves);
     if (room.line.length) room.winner = me;
     else if (room.moves.length === 225) room.winner = "draw";
   } else throw new Problem(400, "未知操作");
+  if (input.autoTactics === false && !room.winner) room.autoTactics = false;
+  else delete room.autoTactics;
   room.revision++;
 }
 
@@ -326,7 +350,7 @@ export class Rooms {
   private db: DatabaseSync;
   constructor(path: string, private instance: string) {
     this.db = new DatabaseSync(
-      path === ":memory:" ? path : path + ".v4.sqlite",
+      path === ":memory:" ? path : path + ".v7.sqlite",
     );
     const version = this.db.prepare("PRAGMA user_version").get()!.user_version;
     if (version === 0) {
@@ -340,7 +364,9 @@ export class Rooms {
         ply INTEGER NOT NULL, arrived INTEGER NOT NULL, started INTEGER NOT NULL,
         wait_ms INTEGER, decision TEXT, late TEXT, PRIMARY KEY(instance,id,ply))`);
         if (path !== ":memory:") {
-          const previous = existsSync(path + ".v3.sqlite") ? 3 : 2;
+          const previous = [6, 5, 4, 3].find((v) =>
+            existsSync(path + ".v" + v + ".sqlite")
+          ) ?? 2;
           const from = path + ".v" + previous + ".sqlite";
           if (existsSync(from)) {
             importGames(this.db, from, "rooms", previous);
@@ -351,13 +377,13 @@ export class Rooms {
             importGames(this.db, path + ".turns.sqlite", "history");
           }
         }
-        this.db.exec("PRAGMA user_version=4; COMMIT");
+        this.db.exec("PRAGMA user_version=7; COMMIT");
       } catch (error) {
         this.db.exec("ROLLBACK");
         this.db.close();
         throw error;
       }
-    } else if (version !== 4) {
+    } else if (version !== 7) {
       this.db.close();
       throw Error("不支持的棋局数据版本");
     }
@@ -400,8 +426,9 @@ export class Rooms {
         count: moves.length,
         revision: room.revision,
         expires,
-        ...(isComputer(room) && { ai: true }),
+        ...(isComputer(room) && { ai: true, ...(room.guest === pine && { xllm: true }) }),
         ...(room.agent && player.owner && { agent: room.agent.opponent.name }),
+        ...(room.agent?.away && { away: true }),
         ...(room.agent?.challenge && { challenge: challengeState(room) }),
       });
     }

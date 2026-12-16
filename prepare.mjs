@@ -21,7 +21,7 @@ cpSync(root, ".local/types", {
   filter: (path) => path.endsWith(".d.ts") || statSync(path).isDirectory(),
 });
 const browser = [];
-for (const entry of ["node.mjs", "app-frame.mjs"]) {
+for (const entry of ["node.mjs", "app-frame.mjs", "xllm.mjs"]) {
   const graph = JSON.parse(execFileSync(join(tool, "runtime/deno"), [
     "info",
     "--no-config",

@@ -20,7 +20,7 @@ function stats(values) {
 }
 
 export function compareAI(log) {
-  if (log?.schemaVersion !== 2 || !Array.isArray(log.events)) {
+  if (![2, 3].includes(log?.schemaVersion) || !Array.isArray(log.events)) {
     throw Error("请使用人机对战的 JSON 记录");
   }
   const moves = new Map();
@@ -37,12 +37,28 @@ export function compareAI(log) {
   const samples = [...moves.values()].map((ai) =>
     ai.late ? { ...ai, ...ai.late, source: ai.source, reason: ai.reason } : ai
   );
-  const calls = samples.filter((a) => Number.isFinite(a.callMs));
+  const observations = samples.flatMap((turn) => turn.loop
+    ? turn.loop.calls.map((call, i) => ({
+      ...call,
+      autoTactics: turn.autoTactics,
+      source: i + 1 === turn.loop.calls.length ? "xllm/" + turn.source : "xllm/tool",
+      requested: turn.requested,
+      requestedProvider: turn.requestedProvider,
+      groupTag: turn.groupTag,
+      planned: turn.planned,
+      plannedProvider: turn.plannedProvider,
+      routeMs: i === 0 ? turn.routeMs : undefined,
+      late: i + 1 === turn.loop.calls.length && turn.late,
+      reason: i + 1 === turn.loop.calls.length ? turn.reason : call.reason,
+    }))
+    : [turn]);
+  const calls = observations.filter((a) => a.source.startsWith("xllm/") || Number.isFinite(a.callMs));
   const reported = calls.filter((a) => Number.isFinite(a.totalTokens));
   const groups = new Map();
-  for (const ai of samples) {
+  for (const ai of observations) {
     const key = [
       ai.source,
+      ai.autoTactics !== false,
       ai.model,
       ai.providerTag,
       ai.requested,
@@ -58,6 +74,7 @@ export function compareAI(log) {
   }
   const rows = [...groups.values()].map((group) => ({
     "来源": group[0].source,
+    "战术接管": group[0].autoTactics === false ? "关" : "开",
     "模型": group[0].model ?? "—",
     "服务编号": group[0].providerTag ?? "—",
     "指定模型": group[0].requested ??
@@ -76,7 +93,8 @@ export function compareAI(log) {
     rows,
     decisions: moves.size,
     calls: calls.length,
-    selected: calls.filter((a) => a.source === "aicc").length,
+    selected: samples.filter((a) => a.source === "aicc").length,
+    tools: samples.reduce((n, a) => n + (a.loop?.tools.length ?? 0), 0),
     reported: reported.length,
     tokens: reported.length
       ? reported.reduce((sum, a) => sum + a.totalTokens, 0)
@@ -165,7 +183,9 @@ if (
         r.decisions,
         "手 · AICC 选点",
         r.selected,
-        "/",
+        "手 · 工具",
+        r.tools,
+        "次 · 模型请求",
         r.calls,
         "次 · 上报用量",
         r.reported,

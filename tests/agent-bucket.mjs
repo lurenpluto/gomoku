@@ -11,7 +11,7 @@ const tool = pathToFileURL(Deno.args[0] + "/cli/");
 const { installHost } = await import(new URL("runtime/host.ts", tool).href);
 const { createBucketModule } = await import(new URL("modules/bucket.ts", tool).href);
 const put = createBucketModule().commands.find((c) => c.verb === "put");
-const app = "gomoku.lurenpluto.bns.did", owner = "alice", agent = "jarvis.zone.invalid";
+const app = "gomoku.lurenpluto.bns.did", owner = Deno.args[1] || "alice", agent = "jarvis.zone.invalid";
 const instance = app + "@" + owner;
 const token = "fixture." + btoa(JSON.stringify({
   iss: "verify-hub",
@@ -109,11 +109,12 @@ globalThis.fetch = async (input, init) => {
         const { callback_secret, resource_id } = params;
         returnPath = params.return_path;
         assert.equal(returnPath, "/room/" + params.request_id);
-        assert.equal(resource_id, "challenge-did-" + params.request_id);
+        const challenge = resource_id === "challenge-did-" + params.request_id;
+        assert.ok(challenge || resource_id === params.request_id);
         share = { callback_secret, resource_id, invite_id: "inv-bob" };
         const info = await shareCallback("inspect");
-        assert.match(info.title, /挑战好友/);
-        assert.deepEqual(info.methods, { did_login: true, oauth: false, password: false });
+        assert.match(info.title, challenge ? /挑战好友/ : /双人对局/);
+        assert.deepEqual(info.methods, { did_login: true, oauth: !challenge, password: !challenge });
         return ok({ invite_id: share.invite_id, url: "https://zone.invalid/sso/share/inv-bob" });
       }
       if (method === "user.main_agent.get") return ok({ agent_id: agent });
@@ -242,7 +243,7 @@ const hostPage =
 import {ConversationEmbedHost} from "/frame/app-frame.mjs";
 let session;
 const host=new ConversationEmbedHost({
-  accept:origin=>origin==="http://127.0.0.1:"+location.port,
+  accept:origin=>origin==="${owner === "bob" ? "http://localhost:" : "http://127.0.0.1:"}"+location.port,
   onInit:init=>{
     document.body.dataset.target=init.target.kind;
     if(init.target.kind==="agent" && (init.target.agentDid!=="${agentDid}"||init.target.memoryMode!=="no_read_write"))throw Error("wrong agent");
@@ -306,7 +307,7 @@ const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, asy
   if (path === "/test-forms") return Response.json(forms);
   return game.fetch(req);
 });
-platform.zone = "localhost:" + server.addr.port;
+platform.zone = (owner === "bob" ? "127.0.0.1:" : "localhost:") + server.addr.port;
 const game = makeApp({ rooms, kernel, platform });
 Deno.addSignalListener("SIGTERM", async () => {
   buckyos.logout(false);

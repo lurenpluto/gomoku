@@ -175,7 +175,8 @@ export function setupAgent(api, accept, render, log) {
       { kind: "agent", event: code },
     );
   }
-  function turnStatus({ pending, results, waitMs, challenge }) {
+  function turnStatus({ pending, results, waitMs, challenge, away }) {
+    challenge ??= away;
     if (pending && !pending.sent && challenge && challenge.used >= challenge.limit) {
       return "次数已用完，请追加授权或结束对局";
     }
@@ -210,7 +211,8 @@ export function setupAgent(api, accept, render, log) {
   }
   function update() {
     if (!state?.agent) return;
-    const { pending, challenge: quota } = state.agent;
+    const { pending, challenge, away } = state.agent;
+    const quota = challenge ?? away;
     const exhausted = quota && quota.used >= quota.limit;
     $("challengeUsage").hidden = !quota;
     if (quota) {
@@ -228,8 +230,9 @@ export function setupAgent(api, accept, render, log) {
     $("retryAgent").disabled = !online || busy || !ready || mode !== "idle";
     $("retryAgent").textContent = pending?.sent ? "补全规则重发" : "发送棋谱";
     $("agentInfo").classList.toggle("warning", !!(paused || failure || exhausted));
-    $("agentStatus").textContent = (state.agent.skill ? "Skill · " : "") +
-      turnStatus(state.agent);
+    $("agentStatus").textContent = away && !online && pending
+      ? "等待原棋盘同步，暂不发送"
+      : (state.agent.skill ? "Skill · " : "") + turnStatus(state.agent);
     if (
       online && ready && mode === "idle" && !busy && pending && !pending.sent &&
       !exhausted && attempted !== pending.request
@@ -258,13 +261,13 @@ export function setupAgent(api, accept, render, log) {
         revision,
         request: turn.request,
         previousAttempt,
-        previousLimit: op === "extend" ? state.agent.challenge.limit : undefined,
+        previousLimit: op === "extend" ? (state.agent.challenge ?? state.agent.away).limit : undefined,
       });
       if (!current()) return;
       accept(result);
       if (!result.prompt || state.agent.pending?.error) return;
       if (
-        !ready || state.revision !== revision ||
+        !ready || (state.agent.away && !online) || state.revision !== revision ||
         (targetChat && targetChat !== chat) ||
         state.agent.pending?.request !== result.state.agent.pending.request
       ) {
@@ -434,7 +437,7 @@ export function setupAgent(api, accept, render, log) {
     selected,
     reset(next) {
       const reuse = ready && state?.winner && next?.agent &&
-        !state.challenge && !next.challenge &&
+        !state.challenge && !next.challenge && !state.agent?.away && !next.agent.away &&
         !next.moves.length &&
         state.agent?.opponent.id === next.agent.opponent.id &&
         state.agent.opponent.did === next.agent.opponent.did;

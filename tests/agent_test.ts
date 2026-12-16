@@ -221,6 +221,134 @@ Deno.test("好友 Agent 预研：两个独立实例，好友手动转录棋谱�
 });
 
 const invited = "did:bns:bob";
+const away = {
+  ...options, opponent: "away", origin: "https://gomoku.friend.invalid",
+  board: crypto.randomUUID(), sendLimit: 10,
+};
+const snapshot = (moves: number[], revision: number) => ({
+  origin: away.origin, board: away.board, moves, revision,
+});
+
+Deno.test("独立 Agent 局占用棋手时提示本区局号，结束该局后可以应战", async () => {
+  const server = fixture(unreachable);
+  try {
+    const { state } = await server.black("", options);
+    const conflict = await server.black("", away, 409);
+    assert.match(conflict.error, /本区独立对局/);
+    assert.ok(conflict.error.includes(state.id.slice(0, 6)));
+    assert.equal((await server.black("")).rooms.length, 1);
+    await server.black("/" + state.id + "/play", { type: "end", revision: state.revision });
+    const response = await server.black("", away);
+    assert.equal(response.state.agent.away.board, away.board);
+    assert.equal(response.state.agent.away.used, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+Deno.test("应战绑定来源和原局，仅安装账号同步合法黑棋，禁止伪造、代下和重复领取", async () => {
+  const reply = Promise.withResolvers<unknown>();
+  const server = fixture(() => reply.promise);
+  const owner = server.black;
+  const guest = server.client(ticket({
+    restricted: true, resource_share: "inv-external", resource_share_did: "did:bns:external",
+  }));
+  try {
+    await guest("", away, 403);
+    for (const patch of [
+      { origin: "https://friend.invalid" }, { origin: "https://gomoku.friend.invalid/#foo" },
+      { origin: "https://gomoku.friend.invalid@elsewhere" }, { origin: "http://gomoku.friend.invalid" },
+      { board: "bad" }, { did: invited }, { sendLimit: 999 }, { history: [112] },
+    ]) await owner("", { ...away, ...patch }, 400);
+    await owner("", { ...away, agentId: "readonly.zone.invalid" }, 403);
+    const { state } = await owner("", away);
+    assert.equal(state.me, "host");
+    assert.equal(state.agent.away.used, 0);
+    const path = "/" + state.id;
+    const sync = path + "/sync";
+    const first = snapshot([112], 2);
+    await guest(sync, first, 403);
+    await owner("", options, 409);
+    await owner("", { ...away, board: crypto.randomUUID() }, 409);
+    await owner("", { ...away, skill: true }, 409);
+    await owner(path + "/play", { type: "move", point: 112, revision: 1 }, 403);
+    for (const patch of [
+      { board: crypto.randomUUID() }, { origin: "https://gomoku.other.invalid" },
+      { moves: ["112"] }, { moves: [225] }, { moves: [112, 112], revision: 3 },
+      { prompt: "text" }, { revision: 1 }, { revision: 999 },
+    ]) await owner(sync, { ...first, ...patch }, 400);
+    await owner(sync, snapshot([112, 113, 110], 4), 409);
+    const { state: accepted } = await owner(sync, first);
+    await owner(sync, first, 409);
+    const params = { op: "claim", request: accepted.agent.pending.request, revision: accepted.revision };
+    await owner(path + "/agent", { ...params, op: "local" }, 403);
+    const claimed = await owner(path + "/agent", params);
+    assert.equal(claimed.state.agent.away.used, 1);
+    assert.doesNotMatch(claimed.prompt, /friend\.invalid|inv-external/);
+    assert.equal((await owner(path + "/agent", params)).prompt, undefined);
+    assert.equal((await owner("", away, 200)).state.id, state.id);
+    const { state: empty } = await owner(sync, snapshot([], 3));
+    assert.equal(empty.agent.pending, undefined);
+    assert.equal(empty.agent.away.used, 1);
+    assert.deepEqual(empty.moves, []);
+    reply.resolve({ request: params.request, point: 111, revision: 2 });
+    await delay(45);
+    assert.deepEqual((await owner(path)).state.moves, []);
+    const next = await owner(sync, snapshot([112], 4));
+    assert.notEqual(next.state.agent.pending.request, params.request);
+    await owner(sync, snapshot([112], 2), 409);
+    await owner(path + "/agent", params, 409);
+    await owner(path + "/play", { type: "end", revision: next.state.revision });
+    await owner(sync, snapshot([], 5), 409);
+  } finally {
+    reply.resolve(null);
+    await server.close();
+  }
+});
+
+Deno.test("应战可从已完成的回合接手，只计算新回传，重启后仍核对原局版本", async () => {
+  const dir = await Deno.makeTempDir();
+  const file = dir + "/pair.sqlite";
+  const reply = Promise.withResolvers<unknown>();
+  let server = fixture(() => reply.promise, file);
+  try {
+    const history = [112, 111, 110, 113];
+    const { state } = await server.black("", { ...away, history });
+    const path = "/" + state.id;
+    assert.deepEqual(state.moves, history);
+    assert.deepEqual(state.agent.results, []);
+    assert.equal(state.agent.away.imported, 2);
+    const sync = path + "/sync";
+    await server.black(sync, snapshot([112, 111, 110, 20, 42], 6), 409);
+    const remote = snapshot([...history, 42], 6);
+    const { state: playing } = await server.black(sync, remote);
+    const { prompt } = await server.black(path + "/agent", {
+      op: "claim", request: playing.agent.pending.request, revision: playing.revision,
+    });
+    const turn = JSON.parse(prompt.split("\n")[1]);
+    assert.deepEqual(turn.moves, remote.moves);
+    assert.equal(turn.owner, owner);
+    reply.resolve({ point: turn.choices[0], request: turn.request, revision: turn.revision });
+    const { state: moved } = await server.black(path + "?after=" + playing.revision);
+    assert.deepEqual(moved.moves, [...remote.moves, turn.choices[0]]);
+    assert.equal(moved.agent.results.length, 1);
+    await server.close();
+    server = fixture(unreachable, file);
+    await server.black(sync, remote, 409);
+    assert.equal((await server.black(path)).state.agent.away.used, 1);
+    const reset = await server.black(sync, snapshot(history, 8));
+    assert.equal(reset.state.agent.results.length, 0);
+    const previous = await server.black(sync, snapshot(history.slice(0, 2), 9));
+    assert.equal(previous.state.agent.away.imported, 1);
+    assert.equal(previous.state.agent.results.length, 0);
+  } finally {
+    reply.resolve(null);
+    await server.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+
 const challenge = { opponent: "challenge", agentId, did: invited, sendLimit: 10 };
 function visitor(server: ReturnType<typeof fixture>, share: string, did = invited) {
   return server.client(ticket({

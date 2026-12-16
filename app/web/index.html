@@ -68,7 +68,12 @@
     </svg>
     <div class="frame">
       <header>
-        <div class="brand"><img src="/icon.svg" width="40" height="40" alt="">松间五子棋<small>GOMOKU</small></div>
+        <div class="brand">
+          <img src="/icon.svg" width="40" height="40" alt="">
+          <span>松间五子棋</span>
+          <small>GOMOKU</small>
+          <span id="appVersion" hidden></span>
+        </div>
         <div class="tools">
           <span class="platform"><i></i><span id="platform">连接中</span></span>
           <button id="sound" aria-label="关闭声音"
@@ -97,6 +102,10 @@
               <button id="computer" aria-pressed="false"><svg><use href="#spark"/></svg>人机对战</button>
               <button id="myAgent" aria-pressed="false" hidden><svg><use href="#chatIcon"/></svg>我的 Agent</button>
             </div>
+            <div id="aiPlayers" role="group" aria-label="白方棋手" hidden>
+              <button id="directAI" aria-pressed="true">系统 AI<span>AICC · 单次选点</span></button>
+              <button id="pineAI" aria-pressed="false">松间棋手<span>xLLM · 实验</span></button>
+            </div>
             <div class="versus" id="seats" hidden>
               <div class="player"
                 id="black"><i class="stone black"></i><div><b>我</b><small>执黑</small></div></div>
@@ -116,6 +125,8 @@
                 placeholder="did:bns:好友名称" autocomplete="off"
                 spellcheck="false">
             </div>
+            <p id="awayNote" role="status" hidden></p>
+            <button id="delegate" class="primary quiet" hidden><svg><use href="#chatIcon"/></svg><span>用我的 Agent 应战</span></button>
             <input id="invite" readonly aria-label="邀请链接" hidden>
             <div id="agentSetup" hidden>
               <label for="agentMode">黑方棋手</label>
@@ -217,6 +228,16 @@
         </section>
       </main>
     </div>
+    <dialog id="pairAgent" aria-labelledby="pairHeading">
+      <button class="close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+      <h2 id="pairHeading">派我的 Agent 应战</h2>
+      <p>两端的五子棋都需要 0.9.0 或更新版本。登录后应显示「受邀应战」和原棋谱。若看到「邀友对弈」，请勿开新局，先在新页面的「设置」核对版本。</p>
+      <label for="awayAddress">我的五子棋网址</label>
+      <input type="url" id="awayAddress" spellcheck="false" autocomplete="off" placeholder="https://gomoku.你的域名">
+      <p>请核对自己的应用地址，保持两个页面在线。只向该页面同步棋谱，授权后使用你的 AI 额度代下白棋，可随时停止。</p>
+      <p id="pairError" role="alert"></p>
+      <button class="primary" id="openHome">打开我的五子棋</button>
+    </dialog>
     <dialog id="help">
       <button class="close"
         aria-label="关闭"><svg><use href="#close"/></svg></button>
@@ -225,6 +246,7 @@
         <li>双方在 15 × 15 的棋盘交叉点上轮流落子，黑棋先手。通常由房主执黑，好友、系统 AI 或 Agent 执白。</li>
         <li>选择「我的 Agent → 黑方棋手 → 邀请好友挑战」，指定好友的 DID。好友执黑，你的 Agent 执白。你可以观战、追加发送次数或结束对局。请保持棋局页面在线，离开后新棋谱会等你回来再发送。好友看不到你的对话。挑战局不支持本地代下。</li>
         <li>Agent 对战每手发送完整棋谱，默认首手附规则和回传命令。选用 Gomoku Skill 时需先安装手册并加入棋手的 UI 集合。旧对话可能尚未加载手册。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发。自己执黑时也可以请本地棋手代下一手。</li>
+        <li>松间棋手可比较候选点，试走白黑各一步。每手最多向 AICC 请求两次，工具只读取本局棋谱，不访问 Jarvis 或个人文件。比较候选点时，「攻」为落子后无黑五格中最多的白子数，「防」为本手阻断的无白五格中最多的黑子数，均不要求连续。</li>
         <li>人机对战由本地规则处理直接获胜和防守。安装版的其他回合由系统 AI 选点，出错或超过等待上限时由本地棋手接管该手。点「AI 详情」查看选点和用量。</li>
         <li>双方入座后开始计时，离开棋盘期间继续计时。只记录已完成的落子，没有超时判负。</li>
         <li>房主开局前可在设置里选择每人悔棋 1–3 次。悔棋退回到你上一次落子前，对方随后的一手也会撤回。次数各自计算，终局后不能悔棋。</li>
@@ -293,6 +315,9 @@
             <option value="0">不设限制</option>
           </select>
           <p id="aiWaitHint">下一次落黑棋生效。不设限制时模型服务仍可能超时。超时由本地接管，模型仍可能产生用量。</p>
+          <label for="autoTactics">本地战术接管</label>
+          <input type="checkbox" role="switch" id="autoTactics" checked aria-describedby="tacticsHint"/>
+          <p id="tacticsHint"></p>
         </div>
       </div>
       <h3>通信记录</h3>
@@ -315,7 +340,7 @@
         <summary>如何读这些耗时</summary>
         <p>本端确认从发起提交算到本设备收到更新。服务端提交包含鉴权、规则检查和写入。通知就绪从写入算到服务器准备推送或返回更新，内核模式包含等待 kmsg 确认的时间。对方设备的网络与显示耗时另计。</p>
         <p>分享回调按同一棋局的鉴权时间窗统计，可能涉及并发请求。快照回查、对方落子或缺少样本时，不适用的数字显示为横线。</p>
-        <p>AI 选点耗时单独统计，从发起 AICC 请求到收到答复、报错或停止等待。Token 取自系统上报，缺失项不计入总和。超时或认输后系统仍可能计费。</p>
+        <p>AI 选点耗时从开始选点到收到答复、报错或停止等待。松间棋手单独列出每次模型请求和工具结果。Token 取自系统上报，缺失项不计入总和。超时或认输后系统仍可能计费。</p>
       </details>
       <p id="retention">本浏览器保留最近 4 份对局记录，每份最多 512 条，到期后下次打开清理。导出不含身份、邀请链接或棋谱。</p>
       <div class="logActions">
@@ -338,7 +363,7 @@
       <details>
         <summary>统计口径</summary>
         <p>按实际模型、推理级别和服务编号分组。近 24 小时包含这段时间内创建的对局。旧记录没有服务编号时单列。系统未确认模型的请求单列，不计入模型响应耗时。</p>
-        <p>响应耗时统计收到模型回答的调用，含迟到回复。平均 Token 按上报次数计算，推理已计入输出。规则落子不计入模型调用。</p>
+        <p>松间棋手与系统 AI 分列，每次模型请求单独计数，落子只记最后采用结果的请求。响应耗时统计收到模型回答的调用，含迟到回复。平均 Token 按上报次数计算，推理已计入输出。规则落子不计入模型调用。</p>
         <p>胜负从白棋视角统计。仅计入由同一模型完成、记录完整、无接管、悔棋和认输的正常终局，可包含规则落子。</p>
       </details>
     </dialog>

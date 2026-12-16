@@ -153,6 +153,41 @@ function explain(ply) {
   return detail;
 }
 
+function showLoop(loop, step, pending, route) {
+  const request = (i) => {
+    const call = loop.calls[i];
+    if (!call) return;
+    const active = pending && call.callMs == null;
+    const label = "xLLM · 请求 " + (i + 1) + (call.model ? " · " + call.model : "");
+    step(label, active ? "等待模型回复" : [
+      call.reason,
+      call.callMs != null ? call.callMs + " ms" : "未收到回复",
+      call.totalTokens != null ? call.totalTokens + " Token" : "未上报用量",
+      changedRoute(route, call) ? "与预检不同" : "",
+    ].filter(Boolean).join(" · "), active);
+  };
+  request(0);
+  for (const tool of loop.tools) {
+    if (tool.name === "compare_moves") {
+      const grid = step("比较候选点 · " + tool.rows.length + " 处", "");
+      grid.className = "evaluations";
+      for (const row of tool.rows) {
+        const tile = document.createElement("span");
+        const point = document.createElement("strong");
+        point.textContent = coord(row.point);
+        tile.append(point, "攻 " + row.attack + " · 防 " + row.block);
+        if (row.wins.length) tile.append(" · 胜点 " + row.wins.map(coord).join("/"));
+        grid.append(tile);
+      }
+    } else {
+      step("试走 · 白 " + coord(tool.point) + " → 黑 " + coord(tool.reply),
+        (tool.tactic ? aiLabel({source: "tactic", reason: tool.tactic}) : "白方候选") +
+        " · " + tool.choices.map(coord).join("、"));
+    }
+  }
+  request(1);
+}
+
 function renderReport() {
   const entry = entries.find((e) => e.ply === selected) ?? entries.at(-1);
   const index = entries.indexOf(entry);
@@ -181,8 +216,11 @@ function renderReport() {
     li.append(title, value);
     if (waiting) li.className = "waiting";
     steps.append(li);
+    return value;
   }
-  step("规则筛选", "检查攻防，保留 " + choices.length + " 个候选点");
+  if ((pending ? entry : ai)?.autoTactics === false) {
+    step("战术接管已关闭", "交给模型选择 · " + choices.length + " 个候选点");
+  } else step("规则筛选", "检查攻防，保留 " + choices.length + " 个候选点");
   if (ai?.source === "tactic") {
     step("本地战术", aiLabel(ai) + " · 未调用模型");
   }
@@ -198,7 +236,11 @@ function renderReport() {
           (changedRoute(route, outcome) ? " · 实际路由与预检不同" : ""),
       );
     }
-    step(
+    const loop = entry.loop ?? outcome?.loop;
+    if (loop) {
+      if (!loop.calls.length && pending) step("松间棋手", "准备战术查询", true);
+      showLoop(loop, step, pending, route);
+    } else step(
       requested ? "指定模型 · " + requested : "AICC · llm.chat",
       outcome?.model
         ? "实际 · " + outcome.model
@@ -212,7 +254,7 @@ function renderReport() {
     ? "等待作答"
     : ai.intent ?? aiLabel(ai).split(" · ")[0];
   $("commentary").textContent = pending
-    ? "系统正在从下方候选点中选择白棋落点。"
+    ? entry.loop?.tools.length ? "已完成战术查询，正在等待落点。" : "系统正在从下方候选点中选择白棋落点。"
     : "棋盘解读 · " + explain(ply);
   if (pending) tick();
   else {
@@ -264,7 +306,12 @@ function renderReport() {
     el.append(label, n);
     $("usageNumbers").append(el);
   }
-  $("usageNote").textContent = outcome?.reasoningTokens !== undefined
+  const calls = (entry.loop ?? outcome?.loop)?.calls;
+  $("usageNote").textContent = calls
+    ? "已上报 " + calls.filter((c) => c.totalTokens != null).length + " / " + calls.length +
+      " 次请求的用量。" + (outcome?.reasoningTokens != null ? "输出中含 " + outcome.reasoningTokens + " 个推理 Token。" : "") +
+      (ai?.reason === "timeout" && !late ? "等待已结束，仍可能产生用量。" : "")
+    : outcome?.reasoningTokens !== undefined
     ? "输出中含 " + outcome.reasoningTokens + " 个推理 Token。"
     : ai?.reason === "timeout" && !late
     ? "等待已结束，模型仍可能产生用量。"
@@ -289,6 +336,8 @@ export function refreshAnalysis() {
       entries.push({
         ply: state.moves.length + 1,
         pending: true,
+        autoTactics: analysis.current.autoTactics,
+        loop: analysis.current.loop,
         requested: analysis.current.requested,
         groupTag: analysis.current.groupTag,
         routeMs: analysis.current.routeMs,
@@ -297,7 +346,11 @@ export function refreshAnalysis() {
       });
     }
     if (!panel.hidden) renderReport();
-    if (
+    if (analysis.current?.loop && !panel.hidden) {
+      poll = setTimeout(() => {
+        if (!panel.hidden && !document.hidden) void refreshAnalysis();
+      }, 1200);
+    } else if (
       (!panel.hidden || $("telemetry").open) && Date.now() < expires &&
       entries.some((e) => e.ai?.reason === "timeout" && !e.late)
     ) {
@@ -330,6 +383,9 @@ function toggle(open) {
     $("showAI").focus({ preventScroll: true });
   }
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state?.xllm && !panel.hidden) void refreshAnalysis();
+});
 $("showAI").onclick = () => toggle(panel.hidden);
 $("hideAI").onclick = () => toggle(false);
 $("prevAI").onclick = () => {

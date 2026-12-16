@@ -3,7 +3,9 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
-import { AiccClient, buckyos, VerifyHubClient } from "/opt/buckyos/libexec/buckyos-tool/dist/node.mjs";
+import {
+  AiccClient, buckyos, parseSessionTokenClaims, VerifyHubClient,
+} from "/opt/buckyos/libexec/buckyos-tool/dist/node.mjs";
 import { catalog, modelInfo } from "../app/models.ts";
 import { endpoint, handleInterrupts, owner, readPassword, root, signal } from "./deploy-ood.mjs";
 
@@ -235,7 +237,7 @@ const rpc = (name, token) =>
     fetcher: (url, init) =>
       fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(20000) }),
   });
-async function login(password, appId, sessions) {
+async function loginUser(password, appId, sessions) {
   const target = appId
     ? { kind: "app", app_instance_id: appId + "@" + owner }
     : { kind: "system", service_id: "control-panel" };
@@ -253,7 +255,63 @@ async function login(password, appId, sessions) {
     !result.session_token || !result.refresh_token || result.user_info?.user_id !== owner ||
     !await verify.verifyToken({ session_token: result.session_token, expected_target: target })
   ) throw Error("invalid_login");
-  return rpc("aicc", result.session_token);
+  return result.session_token;
+}
+async function login(password, appId, sessions) {
+  return rpc("aicc", await loginUser(password, appId, sessions));
+}
+const logout = (refresh_token) => rpc("verify-hub", null).call("logout", { refresh_token });
+
+function expires(token) {
+  const user = parseSessionTokenClaims(token);
+  if (user?.principal_kind !== "user" || user.sub !== owner || user.restricted || user.external ||
+    user.resource_share || user.sudo || !Number.isSafeInteger(user.exp)) throw Error("invalid_login");
+  return user.exp * 1000;
+}
+
+export function gameAccess(token, sessions, hub, now = Date.now) {
+  const target = { kind: "app", app_instance_id: game + "@" + owner };
+  let until = expires(token);
+  let pending;
+  async function rotate() {
+    const pair = await hub.refreshToken({ refresh_token: sessions[0] });
+    if (!pair.refresh_token) throw Error("invalid_login");
+    sessions[0] = pair.refresh_token;
+    if (!pair.session_token ||
+      !await hub.verifyToken({ session_token: pair.session_token, expected_target: target })) {
+      throw Error("invalid_login");
+    }
+    const next = expires(pair.session_token);
+    if (next <= now() + 60000) throw Error("invalid_login");
+    until = next;
+    token = pair.session_token;
+    return token;
+  }
+  return (force = false) => {
+    if (pending) return pending;
+    if (!force && until > now() + 60000) return Promise.resolve(token);
+    pending = rotate().then((fresh) => {
+      pending = undefined;
+      return fresh;
+    });
+    return pending;
+  };
+}
+
+export async function withGameSession(action, prompt = readPassword) {
+  const sessions = [];
+  try {
+    const token = await loginUser(await prompt(), game, sessions);
+    const access = gameAccess(token, sessions, new VerifyHubClient(rpc("verify-hub", null)));
+    return await action(access);
+  } finally {
+    for (const token of sessions) {
+      if (!await logout(token).catch(() => false)) {
+        console.error("未能确认五子棋临时会话已注销，请在本机核对登录状态");
+        process.exitCode = 1;
+      }
+    }
+  }
 }
 async function consent(before, model) {
   console.log("五子棋当前", before.game, "临时目标", model);
@@ -302,7 +360,7 @@ async function main() {
         await optional(
           report,
           "logout",
-          () => rpc("verify-hub", null).call("logout", { refresh_token }),
+          () => logout(refresh_token),
         )
       ) loggedOut++;
     }

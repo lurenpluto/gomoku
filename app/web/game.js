@@ -9,6 +9,7 @@ import {
 } from "./diagnostics.js";
 import { coord, refreshAnalysis, resetTurns, syncTurns } from "./turns.js";
 import { setupModels } from "./models.js";
+import { setupAway } from "./away.js";
 import { setupAgent } from "./agent.js";
 
 const $ = (id) => document.getElementById(id);
@@ -77,7 +78,8 @@ let zone,
   refreshing;
 let epoch = 0, connected = false, joining = false, abort, submitTimer;
 let versusAI = false, versusAgent = false, lastAI;
-const opponent = () => zone ? "系统 AI" : "本地棋手";
+let pine = false;
+const opponent = (xllm) => xllm ? "松间棋手" : zone ? "系统 AI" : "本地棋手";
 let sound = preference("sound") !== "off", audio;
 const heading = (title, subtitle) => {
   $("title").textContent = title;
@@ -172,8 +174,21 @@ if (waitOptions.some((option) => option.value === savedWait)) {
   $("aiWait").value = savedWait;
 }
 $("aiWait").onchange = () => preference("aiWait", $("aiWait").value);
+const autoTactics = $("autoTactics");
+autoTactics.checked = preference("autoTactics") !== "false";
+function showTacticsHint() {
+  $("tacticsHint").textContent = autoTactics.checked
+    ? "已开启。遇到必胜、必防等局面时直接落子，节省 AI 额度。"
+    : "已关闭。下一次落黑棋起，每手都由模型从候选点中选择，可能增加等待和用量。调用失败时由本地兜底。";
+}
+autoTactics.onchange = () => {
+  preference("autoTactics", String(autoTactics.checked));
+  showTacticsHint();
+};
+showTacticsHint();
 const models = setupModels(api, () => state);
 const agent = setupAgent(api, accept, render, log);
+const away = setupAway({ api, accept, render, submit, log, current: () => ({ state, connected, pending }) });
 
 function waitingMessage(ms = 15000) {
   const option = waitOptions.find((item) => Number(item.value) === ms);
@@ -259,9 +274,12 @@ function showGames({ rooms, canCreate }) {
       "action",
       "back",
       "opponents",
+      "aiPlayers",
       "target",
       "aiInfo",
       "challengeInfo",
+      "delegate",
+      "awayNote",
       "agentSetup",
     ]
   ) {
@@ -282,12 +300,14 @@ function showGames({ rooms, canCreate }) {
     el(link, "i", "stone " + (host ? "white" : room.me));
     const label = el(link, "span");
     const side = host
-      ? "管理 · " + room.agent
+      ? (room.away ? "应战 · " : "管理 · ") + room.agent
       : room.challenge
       ? "挑战好友的 Agent"
-      : room.agent || (room.ai ? opponent() : room.me === "black" ? "执黑" : "执白");
+      : room.agent || (room.ai ? opponent(room.xllm) : room.me === "black" ? "执黑" : "执白");
     const turn = room.waiting
       ? "等待好友入座"
+      : room.away
+      ? "管理应战"
       : room.turn === room.me
       ? "轮到你了"
       : room.challenge
@@ -308,7 +328,7 @@ function showGames({ rooms, canCreate }) {
     }`;
     el(link, "strong").textContent = room.waiting ? "查看邀请" : host ? "管理对局" : "继续对局";
     const end = el(row, "button");
-    end.textContent = room.waiting ? "撤销" : "结束";
+    end.textContent = room.away ? "停止" : room.waiting ? "撤销" : "结束";
     end.setAttribute("aria-haspopup", "dialog");
     end.setAttribute(
       "aria-label",
@@ -331,6 +351,8 @@ function selectOpponent(ai, personal = false) {
 $("myAgent").onclick = () => selectOpponent(false, true);
 $("friend").onclick = () => selectOpponent(false);
 $("computer").onclick = () => selectOpponent(true);
+$("directAI").onclick = () => { pine = false; render(); };
+$("pineAI").onclick = () => { pine = true; render(); };
 $("challengerDid").oninput = () => message("");
 $("agentMode").onchange = () => {
   message("");
@@ -340,10 +362,12 @@ function render(pop = false) {
   const ai = state ? state.ai : versusAI;
   const personal = state ? !!state.agent : versusAgent;
   const challenge = state ? !!state.challenge : personal && $("agentMode").value === "challenge";
-  const host = state ? state.me === "host" : challenge;
+  const responding = state ? !!state.agent?.away : away.setup();
+  const delegated = away.sync(state);
+  const host = state ? state.me === "host" : challenge || responding;
   const chessPlayer = state?.agent?.opponent ?? (personal && agent.selected());
   $("waitSetting").hidden = !zone || personal || state && !ai;
-  $("undoSetting").hidden = joining;
+  $("undoSetting").hidden = joining || responding;
   $("undoLimit").disabled = !!state;
   if (state) {
     $("undoLimit").value = String(state.undo.limit);
@@ -353,7 +377,10 @@ function render(pop = false) {
   }
   $("myAgent").hidden = !zone;
   $("agentSetup").hidden = !personal || !!state;
-  $("challengeSetup").hidden = !challenge || !!state;
+  $("challengeSetup").hidden = !(challenge || responding) || !!state;
+  for (const field of ["agentMode", "challengerDid"]) {
+    $(field).hidden = document.querySelector('label[for="' + field + '"]').hidden = responding;
+  }
   const note = $("challengeInfo");
   note.hidden = !state || !challenge || !!state.winner;
   if (!note.hidden) {
@@ -370,8 +397,11 @@ function render(pop = false) {
       : "由好友的设备发送棋谱，你只需要落黑棋。";
   }
   $("games").hidden = true;
-  $("seats").hidden = false;
-  $("opponents").hidden = !!state || !!pathId;
+  $("seats").hidden = !!zone && !!ai && !state;
+  $("aiPlayers").hidden = !zone || !ai || !!state || !!pathId;
+  $("directAI").setAttribute("aria-pressed", !pine);
+  $("pineAI").setAttribute("aria-pressed", pine);
+  $("opponents").hidden = !!state || !!pathId || responding;
   $("target").hidden = ai || personal || !!state || !zone || !!pathId;
   $("invite").hidden = !state?.invitation;
   const info = $("aiInfo");
@@ -383,23 +413,31 @@ function render(pop = false) {
   if (ai) {
     info.textContent = !state
       ? zone
-        ? "可在设置中选 AI 策略组或模型。棋谱会交给模型选点，可能消耗安装账号的 AI 额度。超时或出错时由本地棋手接管该手。"
+        ? pine
+          ? "比较候选点、试走两手。每手最多请求模型两次，消耗安装账号的 AI 额度。建议等待 45 秒以上。"
+          : "可在设置中选 AI 策略组或模型。棋谱会交给模型选点，可能消耗安装账号的 AI 额度。超时或出错时由本地棋手接管该手。"
         : "开发版由本地棋手选点，不调用系统模型。"
       : state.turn === "white"
       ? zone ? waitingMessage(state.aiWaitMs) : "本地棋手正在选点"
       : lastAI
       ? "上一手白棋 · " + aiLabel(lastAI)
       : zone
-      ? "由 BuckyOS AICC 提供模型"
+      ? state.xllm ? "松间棋手 · 可在 AI 详情查看战术查询" : "由 BuckyOS AICC 提供模型"
       : "本地计算 · 不消耗 AI 额度";
   }
   $("back").hidden = state
     ? !!state.winner && (challenge || !ai && !personal)
-    : !($("games").childElementCount || pathId);
+    : !(responding || $("games").childElementCount || pathId);
   const mine = host ? "host" : state?.me ?? (joining ? "white" : "black");
   for (const color of ["black", "white"]) {
     const self = color === mine;
-    $(color).querySelector("b").textContent = self
+    $(color).querySelector("b").textContent = color === "white" && delegated
+      ? "我的 Agent"
+      : color === "white" && state?.assisted && !self
+      ? "好友 · Agent"
+      : color === "black" && responding
+      ? "好友"
+      : self
       ? "我"
       : challenge && color === "black"
       ? state?.waiting ? "待入座" : "好友"
@@ -408,7 +446,7 @@ function render(pop = false) {
       : personal
       ? chessPlayer?.name || "Agent"
       : ai
-      ? opponent()
+      ? opponent(state ? state.xllm : pine)
       : (state && !state.waiting || joining)
       ? "好友"
       : "待入座";
@@ -418,6 +456,10 @@ function render(pop = false) {
     if (joining) {
       heading("好友来邀", "接受邀请后，你将执白棋");
       button("join", "接受邀请", "check");
+    } else if (responding) {
+      drawBoard(away.preview());
+      heading("受邀应战", "好友执黑，你的 Agent 执白");
+      button("create", "授权我的 Agent 应战", "chatIcon", !chessPlayer || !away.available());
     } else if (challenge) {
       heading("好友挑战", "好友执黑，你的 Agent 执白");
       button("create", "授权并创建邀请", "link", !chessPlayer);
@@ -427,21 +469,21 @@ function render(pop = false) {
     } else if (ai) {
       heading(
         "人机对战",
-        zone ? "你执黑先手，系统 AI 执白" : "你执黑先手，本地棋手执白",
+        "你执黑先手，" + opponent(pine) + "执白",
       );
       button("create", "开始人机对战", "spark");
     } else {
-      heading("邀友对弈", "黑棋先手，先连五子者胜");
+      heading("邀友对弈", zone ? "好友可自己执白，或派自己的 Agent 应战" : "黑棋先手，先连五子者胜");
       button("create", "创建邀请", "plus");
     }
     return;
   }
-  agent.sync(state, connected, zone);
+  agent.sync(state, connected && (!responding || !!away.online(state)), zone);
   const { moves, winner, line, resigned, waiting, turn, me, revision } = state;
   $("endGame").hidden = !!winner;
   $("endGame").disabled = !!pending || !connected;
-  $("endGame").textContent = waiting ? "撤销邀请" : "结束对局";
-  $("undo").hidden = waiting || !!winner || host;
+  $("endGame").textContent = responding ? "停止应战" : waiting ? "撤销邀请" : "结束对局";
+  $("undo").hidden = waiting || !!winner || host || delegated;
   if (!host) $("undo").textContent = "悔棋 · " + state.undo[me] + " 次";
   $("undo").disabled = !state.undo.count || !!pending || !connected;
   const previous = moves.at(-1);
@@ -451,7 +493,7 @@ function render(pop = false) {
     }`
     : host ? "好友执黑先手，你可以观战或结束对局" : "黑棋先手，点击交叉点落子";
   $("roomInfo").textContent = `棋局 ${state.id.slice(0, 8)} · ${
-    host ? "房主管理" : me === "black" ? "执黑" : "执白"
+    responding ? "本区应战" : host ? "房主管理" : me === "black" ? "执黑" : "执白"
   } · 版本 ${revision} · ${new Date(state.expires).toLocaleString()} 到期`;
   if (waiting) {
     heading("等待好友入座", host ? "将链接发给指定好友" : "把邀请链接发给一位好友");
@@ -479,13 +521,17 @@ function render(pop = false) {
         : detail,
     );
     button(
-      !challenge && (ai || personal) ? "rematch" : "home",
+      !challenge && !responding && (ai || personal) ? "rematch" : "home",
       !challenge && (me === "black" || !zone) ? "再来一局" : "返回首页",
       "restart",
     );
   } else {
     heading(
-      me === turn
+      delegated && turn === "white"
+        ? "等待本区应战"
+        : responding && turn === "black"
+        ? "等待好友落子"
+        : me === turn
         ? "轮到你了"
         : challenge
         ? challengeTurn(state)
@@ -501,7 +547,7 @@ function render(pop = false) {
       $("action").hidden = true;
     } else button("resign", "认输", "flag", !!pending || !connected);
   }
-  drawBoard(moves, line, turn, me === turn && !pending && connected, pop);
+  drawBoard(moves, line, turn, me === turn && !pending && connected && !delegated, pop);
 }
 function drawBoard(moves = [], line = [], turn, canMove = false, pop = false) {
   const previous = moves.at(-1);
@@ -591,6 +637,8 @@ function accept(
       ? " · 提前结束"
       : trace?.ai
       ? " · " + aiLabel(trace.ai)
+      : next.assisted && trace?.side === "white" && trace?.action === "move"
+      ? " · 白方标记 Agent 代下"
       : trace?.agent
       ? (trace.agent.source === "agent" ? " · Agent 选点" : " · 本地代下")
       : "";
@@ -753,12 +801,13 @@ async function connect(retries = 0) {
     }, Math.min(5000, 700 * (retries + 1)));
   }
 }
-async function submit(type, point) {
+async function submit(type, point, assisted = false) {
   if (!state || !connected || pending || state.winner) return;
   if (type === "move" && state.turn !== state.me) return;
-  const command = { type, point, revision: state.revision };
+  const command = { type, point, revision: state.revision, ...(assisted && { assisted: true }) };
   if (state.ai && zone && type === "move") {
     command.aiWaitMs = Number($("aiWait").value);
+    command.autoTactics = autoTactics.checked;
     const selection = models.selection();
     if (!selection) {
       return message("请在设置中确认策略组或模型，或选择跟随系统");
@@ -808,6 +857,7 @@ function leaveRoom(next) {
   disconnect();
   if (state) closeLog();
   resetTurns();
+  away.reset();
   agent.reset(next);
   state = lastAI = pathId = undefined;
   joining = false;
@@ -863,11 +913,13 @@ function failure(error) {
   logFailure("无法进入棋局", error);
   status("未连接", "warning");
   $("target").hidden = true;
-  $("opponents").hidden = true;
+  $("aiPlayers").hidden = $("opponents").hidden = true;
   $("aiInfo").hidden = $("challengeInfo").hidden = true;
   $("agentSetup").hidden = true;
   $("back").hidden = !pathId;
-  heading(
+  if (!pathId && away.requested()) {
+    heading("受邀应战", error.status === 401 ? "请用自己 Zone 的安装账号登录，返回后核对原棋谱" : "应战未连接，原棋局仍保留");
+  } else heading(
     "暂时无法进入",
     zone ? "受邀者请重新打开原邀请链接" : "请检查账号或邀请链接",
   );
@@ -877,7 +929,8 @@ function failure(error) {
 function confirmAction(type, room) {
   const dialog = $("confirmAction");
   const undo = type === "undo";
-  const verb = undo ? "悔棋" : room.waiting ? "撤销邀请" : "结束对局";
+  const responding = room.away || room.agent?.away;
+  const verb = responding ? "停止应战" : undo ? "悔棋" : room.waiting ? "撤销邀请" : "结束对局";
   const impact = undo
     ? (room.undo.count === 2
       ? "撤回你的上一手和对方的回应"
@@ -885,6 +938,8 @@ function confirmAction(type, room) {
       "，回到你落子前。使用后还剩 " + (room.undo[room.me] - 1) + " 次。"
     : room.waiting
     ? "撤销后邀请链接立即失效，棋局将从列表移除。"
+    : responding
+    ? "仅停止本区的 Agent，原棋盘仍可手动继续。"
     : "双方将立即停局，本局从列表移除，不计胜负。";
   const cost = room.challenge && undo
     ? "已使用的发送次数不会退回。"
@@ -895,7 +950,7 @@ function confirmAction(type, room) {
   $("confirmHint").textContent = "棋局 " + room.id.slice(0, 6) + " · " +
     impact + cost;
   $("confirmCommand").textContent = "确认" +
-    (undo ? "悔棋" : room.waiting ? "撤销" : "结束");
+    (responding ? "停止" : undo ? "悔棋" : room.waiting ? "撤销" : "结束");
   dialog.returnValue = "";
   dialog.onclose = async () => {
     if (dialog.returnValue !== "confirm") return;
@@ -935,6 +990,7 @@ $("invite").onclick = () => $("invite").select();
 $("action").onclick = async () => {
   message("");
   if (action === "login") {
+    away.login();
     const login = new URL("https://sys." + zone + "/login");
     login.searchParams.set("redirect_url", location.href);
     location.assign(login);
@@ -950,7 +1006,7 @@ $("action").onclick = async () => {
         waitMs: state.agent.waitMs,
         skill: !!state.agent.skill,
       }
-      : { opponent: "ai" };
+      : { opponent: state.xllm ? "xllm" : "ai" };
     return navigate({ rematch: { ...rematch, undoLimit: state.undo.limit } });
   }
   if (action === "new") return render();
@@ -984,7 +1040,9 @@ $("action").onclick = async () => {
     return;
   }
   if (action !== "create" && action !== "join") return;
-  const challenge = versusAgent && $("agentMode").value === "challenge";
+  const responding = away.setup();
+  if (responding && !away.available()) return message("请先连接原棋盘。");
+  const challenge = !responding && versusAgent && $("agentMode").value === "challenge";
   const directed = !versusAI && !versusAgent && zone &&
     $("audience").value === "directed";
   const did = challenge ? $("challengerDid").value.trim() : directed ? $("did").value.trim() : "";
@@ -998,7 +1056,7 @@ $("action").onclick = async () => {
   }
   $("action").disabled = $("back").inert = true;
   $("friend").disabled = $("computer").disabled = $("myAgent").disabled = true;
-  $("agentSetup").inert = true;
+  $("aiPlayers").inert = $("agentSetup").inert = true;
   try {
     const result = joining
       ? await api("/api/rooms/" + pathId + "/join", { secret })
@@ -1008,13 +1066,18 @@ $("action").onclick = async () => {
           ...(versusAgent
             ? agent.options()
             : versusAI
-            ? { opponent: "ai" }
+            ? { opponent: pine ? "xllm" : "ai" }
             : { did }),
           ...(challenge && { opponent: "challenge", did, sendLimit: Number($("sendLimit").value) }),
           undoLimit: Number($("undoLimit").value),
+          ...(responding && away.options()),
         },
       );
+    if (responding) away.approve(result.state.id);
     enterRoom(result);
+    if (responding && result.source === "resume") {
+      message("已恢复应战，沿用原棋手、规则和剩余授权。");
+    }
     if (challenge && result.source === "resume") {
       message("已回到原挑战局，沿用原有规则和授权。");
     }
@@ -1038,7 +1101,7 @@ $("action").onclick = async () => {
       $("computer").disabled =
       $("myAgent").disabled =
         false;
-    $("agentSetup").inert = false;
+    $("aiPlayers").inert = $("agentSetup").inert = false;
   }
 };
 
@@ -1047,6 +1110,7 @@ addEventListener("online", () => {
 });
 addEventListener("pageshow", (e) => {
   if (!e.persisted) return;
+  if (!state && !pathId && away.requested()) return location.reload();
   if (!state && !pathId) return navigate();
   if (state && !state.winner) void connect();
 });
@@ -1056,6 +1120,10 @@ try {
   const config = await fetch("/api/config").then((r) => r.json());
   zone = config.zone;
   appVersion = config.version;
+  if (appVersion) {
+    $("appVersion").textContent = "v" + appVersion;
+    $("appVersion").hidden = false;
+  }
   if (!zone) {
     const key = "gomoku.player";
     player = sessionStorage.getItem(key) ??
@@ -1078,9 +1146,16 @@ try {
     joining = true;
     render();
   } else if (pathId) {
-    accept(await api("/api/rooms/" + pathId));
+    const result = await api("/api/rooms/" + pathId);
+    if (result.state.agent?.away) away.init({ id: pathId });
+    accept(result);
     if (!state.winner) void connect();
-  } else showGames(await api("/api/rooms"));
+  } else {
+    const result = await api("/api/rooms");
+    away.init({ canCreate: !!zone && result.canCreate });
+    if (away.setup()) await selectOpponent(false, true);
+    else showGames(result);
+  }
 } catch (e) {
   failure(e);
 }

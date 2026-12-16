@@ -82,8 +82,8 @@ Deno.test("SQLite 重开恢复、跨实例隔离、过期", async () => {
   }
 });
 
-for (const version of [2, 3]) {
-  Deno.test(`v${version} 规则、棋谱与计时只导入 v4 一次，旧库原样保留`, async () => {
+for (const version of [2, 3, 4, 5]) {
+  Deno.test(`v${version} 规则、棋谱与计时只导入 v6 一次，旧库原样保留`, async () => {
     const dir = await Deno.makeTempDir();
     const file = dir + "/games.sqlite";
     try {

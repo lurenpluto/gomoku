@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { type Chat, decide, type Decision, shortlist } from "../app/ai.ts";
-import { computer, create, join, play, type Room, seat } from "../app/game.ts";
+import { computer, create, join, pine, play, type Room, Rooms, seat } from "../app/game.ts";
 import type { Routing } from "../app/models.ts";
 import { development } from "../dev.ts";
 import { delay, serve } from "./support.ts";
@@ -952,5 +953,484 @@ Deno.test("同一手重下后旧超时回复仅记录原调用成本，不影响
     assert.equal(stats.rows[0].draws, 0);
   } finally {
     rooms.close();
+  }
+});
+
+function pineRoom() {
+  const room = whiteTurn();
+  room.guest = pine;
+  return room;
+}
+
+function queryBoard(point = 97, reply = 111) {
+  const result = answer("");
+  result.message!.content = [
+    {
+      type: "tool_use",
+      call_id: "private-compare",
+      name: "compare_moves",
+      args: { points: [point, 113] },
+    },
+    { type: "tool_use", call_id: "private-line", name: "simulate_reply", args: { point, reply } },
+  ];
+  return result;
+}
+
+const pineAnswer = () => answer(JSON.stringify({ point: 113, intent: "布局" }));
+
+async function checkUpgrade(version: number) {
+  const dir = await Deno.makeTempDir({ dir: "/tmp" });
+  const file = dir + "/gomoku.sqlite";
+  try {
+    const direct = whiteTurn();
+    const move = await decide(direct, () => Promise.resolve(pineAnswer()));
+    play(direct, computer, { type: "move", revision: 2, point: move.point });
+    const old = new DatabaseSync(file + ".v" + version + ".sqlite");
+    try {
+      old.exec(`CREATE TABLE rooms(instance TEXT,id TEXT,expires INTEGER,data TEXT);
+        CREATE TABLE history(instance TEXT,id TEXT,expires INTEGER,ply INTEGER,arrived INTEGER,started INTEGER,wait_ms INTEGER,decision TEXT,late TEXT);
+        PRAGMA user_version=${version}`);
+      old.prepare("INSERT INTO rooms VALUES(?,?,?,?)")
+        .run("s", direct.id, direct.expires, JSON.stringify(direct));
+      old.prepare("INSERT INTO history VALUES(?,?,?,2,2000,2000,60000,?,NULL)")
+        .run("s", direct.id, direct.expires, JSON.stringify(move.ai));
+    } finally {
+      old.close();
+    }
+    const game = pineRoom();
+    game.autoTactics = false;
+    let calls = 0;
+    const reply = await decide(game, () =>
+      Promise.resolve(++calls === 1 ? queryBoard() : pineAnswer())
+    );
+    assert.equal(reply.ai.source, "aicc");
+    assert.equal(calls, 2);
+    play(game, computer, { type: "move", revision: 2, point: reply.point });
+    let rooms = new Rooms(file, "s");
+    try {
+      assert.deepEqual(rooms.get(direct.id).moves, game.moves);
+      rooms.put(game, Date.now(), reply.ai);
+    } finally {
+      rooms.close();
+    }
+    rooms = new Rooms(file, "s");
+    try {
+      const stats = rooms.stats(direct.host, null);
+      assert.equal(stats.games, 2);
+      assert.equal(stats.calls, 3);
+      assert.equal(stats.rows.length, 2);
+      for (const row of stats.rows) {
+        assert.equal(row.model, "test-llm");
+        assert.equal(row.calls, row.xllm ? 2 : 1);
+        assert.equal(row.adopted, 1);
+        assert.equal(row.tokens, row.xllm ? 98 : 49);
+      }
+      assert.equal(rooms.analysis(rooms.get(game.id))[0].ai.loop?.tools.length, 2);
+      assert.equal(rooms.analysis(rooms.get(game.id))[0].ai.autoTactics, false);
+      assert.equal(rooms.get(game.id).autoTactics, undefined);
+      assert.equal(rooms.analysis(rooms.get(direct.id))[0].ai.loop, undefined);
+    } finally {
+      rooms.close();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+Deno.test("0.9 升级后系统 AI 和松间棋手分开计量，重启不重复导入", () => checkUpgrade(5));
+Deno.test("0.10.0 升级保留原 AI 记录，重启后保留每手战术模式", () => checkUpgrade(6));
+
+Deno.test("复盘两局 33 个白方局面，关闭接管后 16 手战术也交给模型，启用仍走原规则", async () => {
+  const games = [
+    [computer.id, "H8 G7 G9 H7 I7 J6 J8 I8 I9 H9 H10 K7 K9 H6 I6 I5 H4 F8 E9 J4", 5],
+    [pine, "H8 G8 G9 H9 G7 F7 E6 I10 J11 J10 H10 I11 F8 K9 L8 H12 G13 I9 I12 I7 I8 L9 J9 J8 H6 L10 M11 K10 M10 E9 E7 D6 E5 E4 F6 D4 I5 J4 G6 I6 F5 H7 G5 H5 D8 H4 C9", 11],
+  ] as const;
+  for (const [guest, line, expected] of games) {
+    const moves = points(line);
+    let tactics = 0, calls = 0;
+    for (let i = 1; i < moves.length; i += 2) {
+      const room = create("alice");
+      join(room, guest);
+      room.moves = moves.slice(0, i - 1);
+      room.revision = i;
+      play(room, { id: room.host, owner: true }, {
+        type: "move", point: moves[i - 1], revision: i, autoTactics: false,
+      });
+      const baseline = shortlist(room.moves);
+      if (baseline.tactic) {
+        tactics++;
+        const local = await decide({ ...room, autoTactics: undefined }, () => {
+          throw Error("本地接管不应请求模型");
+        });
+        assert.equal(local.ai.source, "tactic");
+        assert.equal(local.point, moves[i]);
+      }
+      const chosen = await decide(room, (q) => {
+        calls++;
+        const schema = q.response_format!.json_schema!.schema as {
+          properties: { point: { enum: number[] } };
+        };
+        const choices = schema.properties.point.enum;
+        assert.equal(new Set(choices).size, 8);
+        assert.ok(choices.every((p) => !room.moves.includes(p)));
+        assert.equal(Boolean(q.tools), guest === pine);
+        return Promise.resolve(answer(JSON.stringify({ point: choices[1], intent: "进攻" })));
+      });
+      assert.equal(chosen.ai.source, "aicc");
+      assert.equal(chosen.ai.autoTactics, false);
+      assert.equal(chosen.point, shortlist(room.moves, false).choices[1]);
+    }
+    assert.equal(tactics, expected);
+    assert.equal(calls, Math.floor(moves.length / 2));
+  }
+});
+
+Deno.test("两种棋手的战术设置按黑棋落子生效，错误参数不落子，切换和悔棋不混计", async () => {
+  const { owner, rooms, close } = installed(() => Promise.resolve(pineAnswer()));
+  try {
+    for (const opponent of ["ai", "xllm"]) {
+      const { state } = await owner("", { opponent });
+      const path = "/" + state.id;
+      const move = { type: "move", point: 112, revision: 1 };
+      for (const autoTactics of ["false", 0, null]) {
+        await owner(path + "/play", { ...move, autoTactics }, 400);
+      }
+      await owner(path + "/play", { ...move, autoTactics: false });
+      await owner(path + "?after=2");
+      const first = (await owner(path + "/analysis")).analysis.turns[0];
+      assert.equal(first.ai.autoTactics, false);
+      await owner(path + "/play", { type: "undo", revision: 3 });
+      await owner(path + "/play", { ...move, revision: 4, autoTactics: true });
+      await owner(path + "?after=5");
+      const again = (await owner(path + "/analysis")).analysis.turns[0];
+      assert.equal(again.ai.autoTactics, undefined);
+      const stats = rooms.stats("alice", state.id);
+      assert.equal(stats.calls, 2);
+      assert.equal(stats.rows.length, 2);
+      assert.equal(stats.rows.filter((row) => row.autoTactics === false).length, 1);
+    }
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("松间棋手 · 真实 xLLM 工具循环、逐请求路由、幂等、脱敏与计量", async () => {
+  const requests: Parameters<Chat>[0][] = [];
+  const ready = Promise.withResolvers<void>();
+  const result = Promise.withResolvers<Result>();
+  let preflight;
+  const { owner, guest, close } = installed(
+    (q) => {
+      requests.push(q);
+      if (requests.length === 1) return Promise.resolve(queryBoard());
+      ready.resolve();
+      return result.promise;
+    },
+    undefined,
+    undefined,
+    {
+      list: () => Promise.resolve({ groups: [routeEntry()] }),
+      resolve: (_, tools) => {
+        preflight = tools;
+        return Promise.resolve(routedModel);
+      },
+    },
+  );
+  try {
+    await guest("", { opponent: "xllm" }, 403);
+    await owner("", { opponent: "xllm", did: "did:bns:alice" }, 400);
+    const { state } = await owner("", { opponent: "xllm" });
+    const path = "/" + state.id;
+    assert.equal(state.ai, true);
+    assert.equal(state.xllm, true);
+    assert.equal((await owner("")).rooms[0].xllm, true);
+    await guest(path + "/analysis", undefined, 403);
+    const aiGroup = (await owner("/groups")).groups[0].id;
+    await owner(path + "/play", { type: "move", revision: 1, point: 112, aiGroup });
+    const timeout = setTimeout(() => ready.reject(Error("未发起第二次模型请求")), 2000);
+    try {
+      await ready.promise;
+    } finally {
+      clearTimeout(timeout);
+    }
+    const snapshot = (await owner(path + "/analysis")).analysis;
+    assert.equal(preflight, true);
+    assert.equal(requests.length, 2, JSON.stringify(snapshot));
+    const pending = snapshot.current;
+    assert.equal(pending.loop.tools.length, 2);
+    assert.equal(pending.loop.calls[0].totalTokens, 49);
+    assert.equal(pending.loop.calls[1].callMs, undefined);
+    assert.equal(pending.loop.tools[0].rows[0].block, 1);
+    assert.equal(pending.loop.tools[1].reply, 111);
+    assert.doesNotMatch(JSON.stringify(snapshot), /private|alice|encrypted/);
+    assert.deepEqual(requests[0].tools?.map((t) => t.name).sort(), ["compare_moves", "simulate_reply"]);
+    assert.equal(requests[1].tools, undefined);
+    assert.equal(requests[1].messages.at(-1)?.role, "tool");
+    assert.match(JSON.stringify(requests[1].messages.filter((m) => m.role === "tool")), /attack/);
+    assert.match(JSON.stringify(requests[1].messages.filter((m) => m.role === "tool")), /choices/);
+    for (const [i, q] of requests.entries()) {
+      assert.ok("logical_model" in q);
+      assert.equal(q.logical_model, "llm.chat");
+      assert.equal(q.route_group, routeId);
+      assert.equal(q.disable?.web_search, true);
+      assert.equal(q.requirements?.json_schema, true);
+      assert.equal(!!q.requirements?.tool_call, i === 0);
+      assert.equal(q.response_format?.json_schema?.strict, true);
+      assert.equal(q.max_output_tokens, 192);
+      assert.match(q.idempotency_key!, /^[0-9a-f]{64}$/);
+      assert.doesNotMatch(JSON.stringify(q.messages), /installation-owner|alice|did:bns|system:xllm/);
+    }
+    assert.notEqual(requests[0].idempotency_key, requests[1].idempotency_key);
+    const reply = pineAnswer();
+    reply.route_trace!.final_model = routedModel;
+    reply.usage = { input_tokens: 83, output_tokens: 13, reasoning_tokens: 5 };
+    result.resolve(reply);
+    const update = await owner(path + "?after=2");
+    assert.deepEqual(update.state.moves, [112, 113]);
+    const { turns } = (await owner(path + "/analysis")).analysis;
+    assert.equal(turns[0].ai.model, "small:reasoning-low");
+    assert.equal(turns[0].ai.totalTokens, 145);
+    assert.equal(turns[0].ai.reasoningTokens, 5);
+    assert.deepEqual(turns[0].ai.loop.calls.map((c: Decision) => c.totalTokens), [49, 96]);
+    await owner(path + "/play", { type: "undo", revision: 3 });
+    const { stats } = await owner("/stats?room=" + state.id);
+    assert.equal(stats.calls, 2);
+    assert.equal(stats.rows.length, 2);
+    assert.ok(stats.rows.every((r: { xllm: boolean }) => r.xllm));
+    assert.equal(stats.rows.find((r: Decision) => r.model === "test-llm").adopted, 0);
+    assert.equal(stats.rows.find((r: Decision) => r.model === "small:reasoning-low").adopted, 1);
+    assert.doesNotMatch(JSON.stringify({ stats, turns }), /private|alice|encrypted/);
+  } finally {
+    result.resolve(pineAnswer());
+    await close();
+  }
+});
+
+Deno.test("松间棋手 · 单次直接回答、指定模型、明确战术免调用", async () => {
+  const room = pineRoom();
+  const calls: Parameters<Chat>[0][] = [];
+  const chat: Chat = (q) => {
+    calls.push(q);
+    return Promise.resolve(pineAnswer());
+  };
+  const exact = "test-llm@private_provider";
+  const { point, ai } = await decide(room, chat, undefined, 1000, undefined, { exact });
+  assert.equal(point, 113, JSON.stringify(ai));
+  assert.equal(ai.source, "aicc");
+  assert.equal(ai.loop?.tools.length, 0);
+  assert.equal(ai.loop?.calls.length, 1);
+  assert.ok("exact_model" in calls[0]);
+  assert.equal(calls[0].exact_model, exact);
+  assert.equal(calls[0].web_search, false);
+  assert.equal(ai.totalTokens, 49);
+  room.moves = replay.slice(0, 7);
+  assert.equal((await decide(room, chat)).ai.source, "tactic");
+  assert.equal(calls.length, 1);
+});
+
+Deno.test("松间棋手 · 拒绝非法落点、虚构工具、占用点、超限和不受支持的模型", async () => {
+  const unknown = queryBoard();
+  unknown.message!.content = [{
+    type: "tool_use",
+    name: "shell",
+    call_id: "secret",
+    args: { text: "private" },
+  }];
+  const many = queryBoard();
+  many.message!.content.push(...queryBoard().message!.content);
+  for (
+    const [first, limit] of [
+      [answer('{"point":112,"intent":"进攻"}'), 1],
+      [answer('{"point":113,"intent":"布局","extra":"private"}'), 1],
+      [unknown, 1],
+      [many, 1],
+      [queryBoard(112), 1],
+      [queryBoard(97, 112), 1],
+      [queryBoard(), 2],
+    ] as const
+  ) {
+    let n = 0;
+    const decision = await decide(pineRoom(), () => {
+      n++;
+      return Promise.resolve(structuredClone(first));
+    });
+    assert.equal(decision.ai.source, "fallback", JSON.stringify(decision));
+    assert.equal(decision.point, 97);
+    assert.ok(n <= limit, JSON.stringify(decision));
+    assert.ok((decision.ai.loop?.tools.length ?? 0) <= 2);
+    assert.doesNotMatch(JSON.stringify(decision), /secret|shell|private/);
+  }
+  const unavailable = await decide(pineRoom(), () => Promise.reject({ code: "no_candidate_model" }));
+  assert.equal(unavailable.ai.reason, "no_candidate_model");
+  assert.equal(unavailable.ai.loop?.calls.length, 1);
+});
+
+Deno.test("松间棋手 · 首次请求超时后不再执行工具或续费，晚到用量单独保留", async () => {
+  const delayed = Promise.withResolvers<Result>();
+  const late = Promise.withResolvers<Decision>();
+  let n = 0;
+  const chosen = await decide(
+    pineRoom(),
+    () => {
+      n++;
+      return delayed.promise;
+    },
+    undefined,
+    80,
+    (item) => late.resolve(item.ai),
+  );
+  assert.equal(chosen.ai.reason, "timeout");
+  assert.equal(chosen.ai.totalTokens, undefined);
+  delayed.resolve(queryBoard());
+  const updated = await late.promise;
+  assert.equal(n, 1);
+  assert.equal(updated.totalTokens, 49);
+  assert.equal(updated.loop?.tools.length, 0);
+  assert.equal(chosen.ai.loop?.calls[0].totalTokens, undefined);
+});
+
+Deno.test("松间棋手 · 工具后第二次请求超时，迟到用量只补一次且不改棋盘", async () => {
+  const room = pineRoom();
+  const { rooms } = development();
+  const pending = Promise.withResolvers<Result>();
+  const late = Promise.withResolvers<Awaited<ReturnType<typeof decide>>>();
+  let calls = 0;
+  try {
+    const fallback = await decide(
+      room,
+      () => ++calls === 1 ? Promise.resolve(queryBoard()) : pending.promise,
+      undefined,
+      200,
+      late.resolve,
+    );
+    assert.equal(calls, 2);
+    assert.equal(fallback.ai.reason, "timeout");
+    assert.equal(fallback.ai.totalTokens, 49);
+    assert.equal(fallback.ai.loop?.tools.length, 2);
+    play(room, computer, { type: "move", revision: 2, point: fallback.point });
+    rooms.put(room, Date.now(), fallback.ai);
+    pending.resolve(pineAnswer());
+    const result = await late.promise;
+    assert.equal(result.ai.totalTokens, 98);
+    assert.equal(fallback.ai.totalTokens, 49);
+    rooms.late(room.id, 2, result);
+    rooms.late(room.id, 2, result);
+    const stats = rooms.stats(room.host, room.id);
+    assert.equal(stats.calls, 2);
+    assert.equal(stats.rows.length, 1);
+    assert.equal(stats.rows[0].tokens, 98);
+    assert.equal(stats.rows[0].timeouts, 1);
+    assert.equal(stats.rows[0].late, 1);
+    assert.equal(stats.rows[0].adopted, 0);
+    assert.deepEqual(rooms.get(room.id).moves, [112, 97]);
+    assert.equal(calls, 2);
+  } finally {
+    pending.resolve(pineAnswer());
+    rooms.close();
+  }
+});
+
+Deno.test("松间棋手 · 整局模拟 AICC，工具、战术、逐手统计及终局一致", async () => {
+  let requests = 0;
+  const { owner, close } = installed((q) => {
+    requests++;
+    const options = (q.response_format!.json_schema!.schema as {
+      properties: { point: { enum: number[] } };
+    }).properties.point.enum;
+    const result = answer(JSON.stringify({ point: options[0], intent: "进攻" }));
+    if (q.tools) {
+      result.message!.content = [{
+        type: "tool_use",
+        name: "compare_moves",
+        call_id: "private-" + requests,
+        args: { points: options },
+      }];
+    }
+    return Promise.resolve(result);
+  });
+  try {
+    let { state } = await owner("", { opponent: "xllm" });
+    const path = "/" + state.id;
+    for (let i = 0; i < 113 && !state.winner; i++) {
+      const point = Array.from({ length: 225 }, (_, n) => (n * 43 + 112) % 225)
+        .find((p) => !state.moves.includes(p));
+      const before = state.revision;
+      ({ state } = await owner(path + "/play", { type: "move", point, revision: before }));
+      if (state.winner) break;
+      ({ state } = await owner(path + "?after=" + (before + 1)));
+      assert.equal(state.revision, before + 2);
+      assert.equal(new Set(state.moves).size, state.moves.length);
+    }
+    assert.ok(state.winner);
+    const { turns } = (await owner(path + "/analysis")).analysis;
+    assert.equal(turns.length, Math.floor(state.moves.length / 2));
+    for (const { ply, ai, choices } of turns) {
+      assert.ok(choices.includes(state.moves[ply - 1]));
+      if (ai.source === "tactic") continue;
+      assert.equal(ai.source, "aicc");
+      assert.equal(ai.loop.tools.length, 1);
+      assert.equal(ai.loop.calls.length, 2);
+      assert.equal(ai.totalTokens, 98);
+    }
+    const { stats } = await owner("/stats?room=" + state.id);
+    assert.ok(stats.tactics > 0);
+    assert.equal(stats.rows.length, 1);
+    assert.equal(stats.calls, requests);
+    assert.equal(stats.rows[0].adopted * 2, requests);
+    assert.equal(stats.rows[0].tokens, 49 * requests);
+    assert.equal(stats.rows[0].wins + stats.rows[0].losses + stats.rows[0].draws, 1);
+    console.log(
+      "松间棋手模拟终局",
+      state.moves.length,
+      "手，战术",
+      stats.tactics,
+      "手，模型请求",
+      requests,
+    );
+  } finally {
+    await close();
+  }
+});
+
+Deno.test("松间棋手 · 无工具能力的指定模型在落黑前被拦截，悔棋与结束阻止后续模型请求", async () => {
+  const gates = [Promise.withResolvers<Result>(), Promise.withResolvers<Result>()];
+  const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let n = 0;
+  const { owner, close } = installed(
+    () => {
+      started[n]?.resolve();
+      return gates[n++]?.promise ?? Promise.resolve(pineAnswer());
+    },
+    undefined,
+    () =>
+      Promise.resolve({
+        models: [{
+          exact_model: "text@local",
+          api_types: ["llm"],
+          capabilities: { json_schema: true, tool_call: false },
+        }],
+      }),
+  );
+  try {
+    const { state } = await owner("", { opponent: "xllm" });
+    const path = "/" + state.id;
+    const model = (await owner("/models")).models[0];
+    assert.equal(model.tools, false);
+    await owner(path + "/play", { type: "move", revision: 1, point: 112, aiModel: model.id }, 400);
+    assert.equal((await owner(path)).state.revision, 1);
+    assert.equal(n, 0);
+    for (let i = 0; i < 2; i++) {
+      await owner(path + "/play", { type: "move", point: 112, revision: 1 + i * 2 });
+      await started[i].promise;
+      await owner(path + "/play", { type: i ? "end" : "undo", revision: 2 + i * 2 });
+      gates[i].resolve(queryBoard());
+      await delay(15);
+      assert.equal(n, i + 1);
+      assert.deepEqual((await owner(path)).state.moves, i ? [112] : []);
+      assert.equal((await owner(path + "/analysis")).analysis.turns.length, 0);
+    }
+  } finally {
+    for (const gate of gates) gate.resolve(pineAnswer());
+    await close();
   }
 });

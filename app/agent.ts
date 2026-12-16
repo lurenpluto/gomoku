@@ -36,6 +36,14 @@ export type AgentResult = {
 export type AgentGame = {
   opponent: Opponent;
   challenge?: { did: string; limit: number; used: number };
+  away?: {
+    origin: string;
+    board: string;
+    revision: number;
+    imported: number;
+    limit: number;
+    used: number;
+  };
   skill?: string;
   waitMs: number;
   sequence: number;
