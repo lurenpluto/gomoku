@@ -1654,7 +1654,7 @@ dialog form {
 #agentControls button:disabled {
   opacity: .55;
 }
-#chatPane {
+.chatPanel {
   min-width: 0;
   border: 1px solid #bacfb334;
   background: var(--ink);
@@ -1666,11 +1666,11 @@ dialog form {
   flex-direction: column;
   overflow: hidden;
 }
-#chatPane .inspectorHead {
+.chatPanel .inspectorHead {
   padding: 10px 13px 10px 18px;
   gap: 5px;
 }
-#chatPane h2 {
+.chatPanel h2 {
   flex: 1;
   display: flex;
   gap: 9px;
@@ -1678,31 +1678,31 @@ dialog form {
   font: 500 16px/1.4 system-ui,sans-serif;
   letter-spacing: .02em;
 }
-#chatPane h2 svg {
+.chatPanel h2 svg {
   color: var(--gold);
 }
-#chatPane button, #reloadAgents {
+.chatPanel .inspectorHead button, #reloadAgents {
   width: 34px;
   height: 34px;
   color: var(--muted);
 }
-#chatPane button:hover, #reloadAgents:hover, #agentControls button:not(:disabled):hover {
+.chatPanel .inspectorHead button:hover, #reloadAgents:hover, #agentControls button:not(:disabled):hover {
   background: #f3ce9115;
   color: var(--gold);
 }
-#conversation {
+#conversation, #coachConversation {
   flex: 1;
   min-height: 0;
   background: #0b211f;
   border-block: 1px solid var(--line);
 }
-#conversation iframe {
+#conversation iframe, #coachConversation iframe {
   border: 0;
   display: block;
   width: 100%;
   height: 100%;
 }
-#chatStatus {
+#chatStatus, #coachStatus {
   padding: 9px 14px;
   font-size: 12px;
 }
@@ -1727,7 +1727,7 @@ dialog form {
   .chatOpen .scenery {
     height: clamp(90px,14svh,140px);
   }
-  .chatOpen #chatPane {
+  .chatOpen .chatPanel {
     flex: 1;
   }
 }
@@ -1735,7 +1735,7 @@ dialog form {
   .chatOpen main {
     flex-wrap: wrap;
   }
-  .chatOpen #chatPane {
+  .chatOpen .chatPanel {
     max-width: 950px;
     height: 560px;
   }
@@ -1744,13 +1744,147 @@ dialog form {
   }
 }
 @media (max-width:940px) {
-  #chatPane {
+  .chatPanel {
     height: max(460px,70svh);
   }
 }
 @media (max-width:365px) {
   #opponents svg {
     display: none;
+  }
+}
+#recent {
+  font-size: 13px;
+  margin-top: 14px;
+  color: var(--muted);
+}
+#recent summary {
+  text-align: center;
+  cursor: pointer;
+}
+#recent a {
+  display: flex;
+  justify-content: space-between;
+  padding: 10px 5px;
+  border-bottom: 1px solid var(--line);
+}
+#recent b, #recent a:hover, #coachPane h2 small, #showCoach {
+  color: var(--gold);
+}
+#coachPane h2 small {
+  font: 12px system-ui,sans-serif;
+  border: 1px solid #eccb8636;
+  padding: 2px 7px;
+  border-radius: 12px;
+}
+#coachPane {
+  height: clamp(560px,calc(100svh - 180px),760px);
+}
+#coachIntro {
+  flex: 1;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  background: radial-gradient(ellipse at top right,#31534988,transparent 65%);
+}
+#coachMoves {
+  display: flex;
+  gap: 10px;
+  margin: 8px 0 14px;
+}
+#coachMoves span {
+  display: flex;
+  flex: 1;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  min-height: 50px;
+  font-size: 14px;
+  background: #01161355;
+  border: 1px solid var(--line);
+}
+#coachMoves span:last-child {
+  border-color: #eabe7d80;
+  color: var(--gold);
+}
+#coachMoves .stone {
+  width: 21px;
+  height: 21px;
+}
+.coachText {
+  padding: 20px 22px;
+}
+.coachText h3 {
+  font: 600 24px/1.5 var(--serif);
+  margin: 5px 0;
+}
+.coachText p, #coachPane label {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin: 8px 0 16px;
+}
+#coachSelect {
+  margin-top: 5px;
+}
+#coachTools {
+  padding: 0 15px 10px;
+  min-width: 0;
+}
+.coachLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  justify-content: space-between;
+}
+#coachIdentity {
+  font-size: 14px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#revokeCoach {
+  flex-shrink: 0;
+  color: #efbea6;
+  font-size: 13px;
+  min-height: 31px;
+}
+#coachScope, #coachRead, #coachStatus {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+#coachScope {
+  margin-bottom: 10px;
+}
+#coachAudit {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+#coachRead {
+  cursor: pointer;
+  color: #a3d7bd;
+}
+#coachRead.warning {
+  color: #ffc39e;
+}
+#coachTools select {
+  height: 38px;
+  padding: 6px;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+#askCoach {
+  width: 64px;
+  height: 38px;
+  flex-shrink: 0;
+  font-size: 14px;
+}
+@media (max-width: 940px) {
+  #coachPane {
+    height: max(560px,85svh);
   }
 }
 @media (prefers-reduced-motion:reduce) {

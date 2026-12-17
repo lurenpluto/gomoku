@@ -13,7 +13,7 @@ case "${1:-dev}" in
     "$deno" lint app/*.ts app/web/*.js scripts tests dev.ts prepare.mjs ;;
   test|live)
     suite=(tests/live_test.ts)
-    if [ "$1" = test ]; then suite=(tests/game_test.ts tests/ai_test.ts tests/agent_test.ts); fi
+    if [ "$1" = test ]; then suite=(tests/game_test.ts tests/ai_test.ts tests/agent_test.ts tests/coach_test.ts); fi
     exec "$deno" test --unstable-sloppy-imports --allow-env --allow-read=app,/tmp --allow-write=/tmp --allow-net=127.0.0.1 "${suite[@]}" ;;
   browser)
     exec node tests/browser.mjs ;;
@@ -23,6 +23,10 @@ case "${1:-dev}" in
     exec node tests/away-play.mjs ;;
   away-probe)
     exec node tests/away-play.mjs ;;
+  did-probe)
+    exec node --experimental-transform-types tests/did-object.mjs ;;
+  coach-probe)
+    exec node tests/coach-play.mjs ;;
   skill)
     export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797235200}"
     "$cli" pikg doctor skill/dapp_meta | node -e 'const d=JSON.parse(require("fs").readFileSync(0));const lint=d.data?.checks?.find(x=>x.name==="skill_lint");console.log(lint||d.error);if(!d.data?.healthy||lint?.status!=="ok")process.exit(1)'
@@ -36,5 +40,5 @@ case "${1:-dev}" in
     "$cli" pikg pack dapp_dist
     "$cli" pikg info "dapp_dist/$(node -p 'require("./dapp_meta/pikg.json").pikg_file')"
     node tests/package.mjs ;;
-  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|away-probe|skill|pack]"; exit 2 ;;
+  *) echo "usage: ./gomoku [dev|check|test|live|browser|agent-probe|away-probe|did-probe|coach-probe|skill|pack]"; exit 2 ;;
 esac

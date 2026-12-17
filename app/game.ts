@@ -406,13 +406,17 @@ export class Rooms {
         JSON.parse(String(row.data))
       );
   }
-  active(player: Actor) {
+  active(player: Actor, recent?: { id: string; count: number; winner: Room["winner"] }[]) {
     const rows = this.db.prepare(
       "SELECT data FROM rooms WHERE instance=? AND expires>? ORDER BY expires DESC, id",
     ).iterate(this.instance, Date.now());
     const games = [];
     for (const row of rows) {
       const room: Room = JSON.parse(String(row.data));
+      if (recent && recent.length < 5 && player.owner && room.host === player.id &&
+        room.winner && room.moves.length && !room.agent?.away) {
+        recent.push({ id: room.id, count: room.moves.length, winner: room.winner });
+      }
       if (
         room.winner || (!room.guest && !room.invitation) ||
         !occupiedSeat(room, player)

@@ -11,6 +11,7 @@ import { coord, refreshAnalysis, resetTurns, syncTurns } from "./turns.js";
 import { setupModels } from "./models.js";
 import { setupAway } from "./away.js";
 import { setupAgent } from "./agent.js";
+import { setupCoach } from "./coach.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (parent, tag, cls = "") => {
@@ -187,6 +188,7 @@ autoTactics.onchange = () => {
 };
 showTacticsHint();
 const models = setupModels(api, () => state);
+const coach = setupCoach(api, log);
 const agent = setupAgent(api, accept, render, log);
 const away = setupAway({ api, accept, render, submit, log, current: () => ({ state, connected, pending }) });
 
@@ -233,7 +235,7 @@ async function api(path, data, signal, retry = true) {
     !res.ok ||
     !(result.state || result.ticket || result.analysis || result.stats ||
       Array.isArray(result.models) || Array.isArray(result.groups) ||
-      Array.isArray(result.agents) ||
+      Array.isArray(result.agents) || result.coach ||
       Array.isArray(result.rooms) ||
       (path.startsWith("/api/rooms/agents?skill=") &&
         typeof result.status === "string"))
@@ -261,7 +263,20 @@ function challengeTurn(room) {
   if (room.challenge.phase === "queued") return "等待发送棋谱";
   return "等待 Agent 落子";
 }
-function showGames({ rooms, canCreate }) {
+function showGames({ rooms, canCreate, recent = [] }) {
+  const history = $("recent");
+  history.hidden = !recent.length;
+  history.open = false;
+  const nav = history.querySelector("nav");
+  nav.replaceChildren();
+  for (const room of recent) {
+    const link = el(nav, "a");
+    link.href = "/room/" + room.id;
+    link.onclick = (event) => follow(event, room.id);
+    const result = { black: "黑胜", white: "白胜", draw: "和棋", ended: "提前结束" };
+    el(link, "span").textContent = room.id.slice(0, 8) + " · " + room.count + " 手";
+    el(link, "b").textContent = result[room.winner] + " ›";
+  }
   const games = $("games");
   games.replaceChildren();
   games.hidden = true;
@@ -479,6 +494,8 @@ function render(pop = false) {
     return;
   }
   agent.sync(state, connected && (!responding || !!away.online(state)), zone);
+  $("recent").hidden = true;
+  coach.sync(state);
   const { moves, winner, line, resigned, waiting, turn, me, revision } = state;
   $("endGame").hidden = !!winner;
   $("endGame").disabled = !!pending || !connected;
@@ -858,6 +875,7 @@ function leaveRoom(next) {
   if (state) closeLog();
   resetTurns();
   away.reset();
+  coach.reset();
   agent.reset(next);
   state = lastAI = pathId = undefined;
   joining = false;
@@ -1119,6 +1137,7 @@ showMode();
 try {
   const config = await fetch("/api/config").then((r) => r.json());
   zone = config.zone;
+  if (config.coach && zone) coach.enable(zone);
   appVersion = config.version;
   if (appVersion) {
     $("appVersion").textContent = "v" + appVersion;

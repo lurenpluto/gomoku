@@ -101,7 +101,14 @@ globalThis.fetch = async (input, init) => {
     }
     const { method, params, sys } = JSON.parse(init.body);
     const ok = (result) => Response.json({ result, sys: [sys[0]] });
-    if (method === "verify_token") return ok(params.session_token.startsWith("test."));
+    if (method === "verify_token") {
+      if (params.session_token.startsWith("coach.")) {
+        assert.deepEqual(params.expected_target, { kind: "app", app_instance_id: agent + "@" + owner });
+        return ok(true);
+      }
+      assert.deepEqual(params.expected_target, { kind: "app", app_instance_id: instance });
+      return ok(params.session_token.startsWith("test."));
+    }
     assert.equal(sys[1], token);
     if (url === origin + "/kapi/control-panel") {
       if (method === "resource.share.issue") {
@@ -254,6 +261,14 @@ const host=new ConversationEmbedHost({
   async onSend({text}) {
     if(!session) change("trial-session");
     host.turn("running");
+    if(text.startsWith("五子棋私人教练")) {
+      const item=document.body.appendChild(document.createElement("p"));
+      item.className="question";
+      item.dataset.text=text;
+      item.textContent="已收到教练问题";
+      host.turn("idle");
+      return;
+    }
     const r=await fetch("/test-move",{method:"POST",body:text});
     if(!r.ok)throw Error("submission failed");
     if(window.waitForReply) await window.waitForReply;
@@ -308,6 +323,7 @@ const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, asy
   return game.fetch(req);
 });
 platform.zone = (owner === "bob" ? "127.0.0.1:" : "localhost:") + server.addr.port;
+platform.objectOrigin = "http://127.0.0.1:" + server.addr.port;
 const game = makeApp({ rooms, kernel, platform });
 Deno.addSignalListener("SIGTERM", async () => {
   buckyos.logout(false);

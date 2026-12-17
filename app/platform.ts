@@ -18,6 +18,7 @@ import { Kernel } from "./kernel.ts";
 import { type Chat, chatRoute, outputLimit } from "./ai.ts";
 import type { Routing } from "./models.ts";
 import { type AgentBridge, agentBridge } from "./agent.ts";
+import build from "./sdk/gomoku-build.json" with { type: "json" };
 
 export interface Platform {
   agents?: AgentBridge;
@@ -27,7 +28,8 @@ export interface Platform {
   chat: Chat;
   routing?: Routing;
   listModels: () => Promise<unknown>;
-  verify: (token: string) => Promise<boolean>;
+  objectOrigin?: string;
+  verify: (token: string, expectedInstance?: string) => Promise<boolean>;
   issue: (
     request: Record<string, unknown>,
   ) => Promise<{ url: string; invite_id: string }>;
@@ -107,6 +109,7 @@ export async function connect() {
     owner,
     instance,
     zone,
+    objectOrigin: "https://" + build.name + "." + zone,
     listModels: () => buckyos.getAiccClient().listModels({ view: "use" }),
     routing: {
       list: () => buckyos.getAiccClient().listRoutingGroups(),
@@ -125,10 +128,10 @@ export async function connect() {
       "exact_model" in request
         ? buckyos.getAiccClient().chatCompletionsCreate(request)
         : buckyos.getAiccClient().helperLlmChat(request),
-    verify: (token) =>
+    verify: (token, expectedInstance = instance) =>
       buckyos.getServiceRpcClient("verify-hub").call("verify_token", {
         session_token: token,
-        expected_target: target,
+        expected_target: { kind: "app", app_instance_id: expectedInstance },
       }),
     issue: (request) =>
       buckyos.getServiceRpcClient("control-panel").call(

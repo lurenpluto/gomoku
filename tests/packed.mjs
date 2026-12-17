@@ -240,12 +240,15 @@ try {
     /frame-src zone\.invalid;/,
   );
   assert.equal((await http(base + "/agent.js")).status, 200);
+  assert.equal((await http(base + "/coach.js")).status, 200);
+  assert.equal((await http(base + "/coach.ts")).status, 404);
   assert.equal((await http(base + "/away.js")).status, 200);
   assert.equal((await http(base + "/frame/app-frame.mjs")).status, 200);
   assert.equal((await http(base + "/frame/node.mjs")).status, 404);
   assert.equal((await http(base + "/frame/xllm.mjs")).status, 404);
   const config = await (await http(base + "/api/config")).json();
   assert.match(config.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(config.coach, true);
   assert.equal((await http(base + "/turns.js")).status, 200);
   assert.equal((await http(base + "/models.js")).status, 200);
   const ui = await http(base + "/diagnostics.js");

@@ -50,6 +50,6 @@ for (const name of ["LICENSE", "NOTICE"]) {
 const manifest = JSON.parse(readFileSync("dapp_meta/app.json", "utf8"));
 writeFileSync(
   join(destination, "gomoku-build.json"),
-  JSON.stringify({ version: manifest.version, browser }) + "\n",
+  JSON.stringify({ version: manifest.version, did: manifest.did, name: manifest.name, browser }) + "\n",
 );
 console.log(`BuckyOS SDK ${version} · offline`);

@@ -1,10 +1,70 @@
 # Jarvis 对战与好友挑战
 
-2026-12-15（北京时间） · 松间五子棋 0.9.0 · BuckyOS 0.7.0 · CLI / SDK 0.7.223
+2026-12-16（北京时间） · 松间五子棋 0.11.0 · BuckyOS 0.7.0 · CLI / SDK 0.7.223
 
 0.5.0 已接入同一 Zone 内的「我的 Agent」。棋盘用系统会话把局面发给选定的 Agent，让它用系统自带的 `buckyos bucket put` 提交一个落点。五子棋服务负责验证和落盘。原「人机对战」继续直接调用 AICC。**已在 OOD 核对真实 Jarvis 的 29 次回传，含一局完整的 28 手白棋。** [实测口径与结果](PLATFORM.md#050-jarvis-对战)
 
 一手的成功标准是黑棋落下后，选定的 Jarvis 自己选点并提交，白棋恰好落一次，刷新后棋谱相同。**收到聊天回复、回合变成空闲、有人写入同名文件，都不足以判定成功。**
+
+## DID Object 与私人教练
+
+按照 [#855 中的建议](https://github.com/buckyos/buckyos/issues/855#issuecomment-7729002070)，一盘棋对应一个对象。**对象负责告诉 Jarvis 正在看哪盘棋、局面有多新、允许做什么。对话系统另行决定这些消息会进入哪段聊天。** 下列两个实验使用本机系统工具或源码和模拟数据，未把对象接口部署到 OOD，未调用模型。0.10.1 的对战仍用原有回传方式。
+
+### 0.11.0 只读教练
+
+[教练面板](app/web/coach.js)和[只读服务](app/coach.ts)已经接入五子棋。下方独立实验中的 `play` 仅存在于测试服务。安装包中，教练只有 `position` 属性和 `review` 只读动作。原有 Agent 对战继续走桶回传。无需改变 v7 棋局数据、服务端点、桶或安装权限。
+
+| 入口 | 权限与行为 |
+|---|---|
+| `GET /api/rooms/<id>/coach` | [安装用户认证](app/platform.ts)和棋局席位校验后，返回本局有效授权、有效期及访问计数。授权以服务进程内存为准。 |
+| `POST /api/rooms/<id>/coach` | 同一用户入口。授权时用 `op=grant`、`revision` 和 `agentId`，服务端复核自有就绪 Agent 和代下占用。提问时用 `op=ask`、授权 ID、版本、问题类型及可选手数生成提示。撤销时用 `op=revoke` 和原授权 ID，避免旧标签撤销新授权。 |
+| `GET /objects/rooms/<id>` 及 `?type=profile` | 只接受所选 Agent 的 Bearer 会话，先验证才返回卡片和能力说明。卡片使用应用 DID 加 `:rooms:<id>`，访问地址由应用名和本区域名生成，不采信请求中的 Host。 |
+| `GET …/props/position` | 当前版本、规则、棋谱、末手坐标、轮次、结果、认输标记和连线。不含玩家身份、邀请、落子请求、对话或模型输出。 |
+| `POST …/methods/review` | 只接受 `review`，参数为当前 `revision` 和整数 `ply`。从权威棋谱截取前 0 至当前总手数的记录，旧版本返回 409。前缀不包含随后的胜负及连线。 |
+
+玩家入口只接受面向当前五子棋实例的用户会话。对象入口另行校验所选 Agent 的完整应用实例、账号、主体类别和有效期，再由 Verify Hub 按服务端确定的 Agent 实例验签。OpenDAN 的应用主体须属于安装账号，Agent 主体须匹配所选 DID 或安装账号，均要求相同的实例绑定。未携带 Bearer、用户身份、外区身份、受限身份和分享会话均不能读取。验签和读取请求体后重新核对授权，防止撤销中的请求继续读棋。**授权覆盖这个 Agent 实例在有效期内的请求，无法区分其不同聊天或工作会话。** 已授权的 Agent 在其他会话里也可能读取这一盘。
+
+教练使用 `ConversationEmbed` 的 Agent 目标和 `no_read_write`，不自动清理原对话。面板根据连接时的状态标明会话复用情况。提问只发地址、短局号、版本、问题和需要的手数，不附带棋谱或访问凭据。页面不读取聊天正文。收到嵌入框状态不能证明消息已送达，收到对象请求也不能证明具体的模型调用。授权、刷新、重连和换局均不会自动请求分析。
+
+运行 `./gomoku coach-probe` 复现[桌面与移动端测试](tests/coach-play.mjs)，运行 `./gomoku test` 复现[单局权限与版本测试](tests/coach_test.ts)。实机状态和排查入口见[平台记录](PLATFORM.md#0110-私人教练)。
+
+### 独立实验中的棋局对象
+
+在项目目录运行 `./gomoku did-probe`。本机使用 Node 24、BuckyOS 分发的 WebSDK 和 `agent_tool`。[实验服务](tests/did-object.mjs)只监听回环地址，用内存棋局和临时身份模拟服务端权限，复用游戏的落子、候选和回合校验。客户端实际读取对象卡片、能力描述和属性，并调用动作。
+
+| 使用者 | 实际验证 | 适用场景 |
+|---|---|---|
+| 只读教练 | `read` 发现 `position`，读到局号、版本、完整棋谱、轮次和结果。不能读另一盘棋，看不到落子请求，也不能直接调用 `play`。 | 提问时给出对象地址、预期版本和问题，让 Jarvis 从服务端获取局面，减少手工传棋谱和重复说明。 |
+| 只读教练 | `xcall review(revision, ply)` 得到当前棋谱的前若干手，终局后仍可读。版本不符时拒绝。 | 比较某手前后的局面。分析由 Jarvis 完成，实验没有保存悔棋前的历史分支。 |
+| 获准代下的棋手 | 仅在待落子时提供 `request`、`choices` 和 `play(revision, request, point)`。成功返回局号、新版本和落点。 | 可用一次结构化回执代替创建文件、上传桶和等待读回。回执能证明棋局已更新，无法证明聊天已处理完毕。 |
+
+两盘棋的版本相同，混用请求也会被拒绝。另测了非法点位、重复提交、悔棋、同版本重发和提前结束。这些检查由五子棋服务负责。实验允许一个模拟身份操作两盘，线上仍保留同一棋手同时只下一局的限制。若两个对象都授权给同一个棋手，选错对象并拿到它的有效请求仍有风险，授权范围应限定到当前棋局和动作。
+
+本机 `agent_tool read` 摘要可见动作名、描述和 `effect`，未展开完整入参定义及 `x-buckyos:risk`。实验把必填参数也写进描述。标准工具调用不依赖 Gomoku Skill，实际 Jarvis 能否仅凭描述正确调用仍需实测。内置 `ui_core` 要求对 `read_only` 以外的动作先询问用户。声明事件也不能保证会自动唤醒 Jarvis。本轮没有测自动应战、推理质量、耗时或 Token。
+
+### 会话选择
+
+先运行 `./gomoku check` 准备应用 SDK，再执行 `node tests/did-session.mjs`。默认读取相邻仓库的 `../buckyos/src/frame/desktop`，也可把 Desktop 目录作为第一个参数传入，需该目录已有 TypeScript 和 Zod。[实验](tests/did-session.mjs)使用真实嵌入 SDK 和 Desktop 会话选择代码，窗口、应用列表和消息后端在内存中模拟。
+
+| 操作 | 结果 |
+|---|---|
+| 同一应用、Jarvis 和 `no_read_write`，先发棋局 A 的对象地址，再重新嵌入发送 B，最后指定先前的 ID 回到 A | 三次都是 `session-1`，只创建一条会话，创建时标题为空。对象地址作为消息内容出现时，系统已经选定了会话。 |
+| 在 Agent 目标中分别加入 `objectUrl`、`conversationKey`、`forceNew` 或 `title` | 全部返回 `invalid_params`，消息没有送出。 |
+| 预置同来源、同 Agent、同记忆模式的两条会话 | 默认选最近的，显式指定各自的 `sessionId` 都能恢复。私人会话返回 `denied`，不存在的 ID 返回 `not_found`。 |
+| 切换到 `normal` 再切回 `no_read_write` | 新建一条符合记忆模式的会话，切回时复用原会话。此选项控制长期记忆读写，不能清空当前聊天历史。 |
+
+[五子棋](app/web/agent.js)已按局号在标签页缓存 `sessionId`。如果两局在首次进入时得到相同的 ID，按局缓存也会指向同一段历史。[Desktop](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/desktop/src/components/conversation/embed/ConversationEmbedApp.tsx#L75-L138) 先根据应用来源、Agent 和记忆模式选会话，只有找不到匹配项才在首条消息时创建。OpenDAN 的 `/new` 和 `/clean` 会轮换当前对话的上下文，游戏不应自动发送这些命令。
+
+[MessageHub 的会话对象](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/msg_center/src/obj_provider.rs#L131-L200)提供会话状态和消息，[OpenDAN 的会话对象](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/opendan/src/obj_provider.rs#L74-L99)提供运行状态、报告和工作日志。读取仍受权限控制。两者都没有给嵌入应用提供按棋局新建会话的动作，也无需让游戏读取用户私聊。
+
+建议保留 [#855](https://github.com/buckyos/buckyos/issues/855) 的业务会话诉求。以应用、用户、Agent、用途和稳定棋局 ID 创建或恢复会话，标题用于显示。棋局版本只用于校验局面。验收时 A、B 对应不同的会话，回到 A 仍能找到原来的 A，刷新或重试不重复创建。同一局的「教练」和「代下」也应允许分开。
+
+### 上机前的两个条件
+
+1. **能定位棋局。** SDK 拒绝未注册的 `obj://gomoku/rooms/…`。完整应用 ID 形式 `obj://gomoku.example.bns.did/rooms/<id>` 对应 `/kapi/gomoku.example.bns.did/obj/rooms/<id>`。在 233 上匿名请求当前已部署应用的对应路径，测试局号全零，返回 503。该节点的五子棋只在应用路由表中，`/kapi` 按服务路由，0.10.1 也还没有对象服务。下一步优先验证本区应用 HTTPS 域名下的 `/objects/rooms/<id>`。本轮只在回环服务验证了两类地址。
+2. **能验证受托的 Agent。** [现有玩家入口](app/platform.ts)校验应用目标和用户身份。即使模拟验签成功，Agent 身份也返回 401。需单独核对真实 Agent 的身份、令牌受众和资源授权。限定指定棋局、动作、有效期，可撤销。不要把玩家令牌放进 URL。在两个回环端口间实测，[Agent 工具](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/agent-did-object-lib/src/zone.rs#L92-L127)未向另一来源发送本区凭据，WebSDK 的 `DIDObjectClient` 会发送回调提供的测试凭据，调用方应固定可信目标。跨 Zone 需另外验证委托。
+
+首轮真实验收建议从主人主动发起的只读复盘开始。仅授权一个已结束的棋局，要求 Jarvis 报出局号、版本、总手数和指定手的坐标，再核对另一局不可读、撤销后原局不可读。换局后故意追问上一局，核实能否按新对象重新取数。通过后再评估单手确认落子和事件订阅。常规自动选点继续使用 AICC 或 xLLM。
 
 ## 0.9.0 双端应战
 

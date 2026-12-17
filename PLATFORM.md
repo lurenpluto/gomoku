@@ -4,6 +4,65 @@
 
 2026-12-13（北京时间），`192.168.100.233`，Gomoku 0.1.0。运行节点分发清单为 BuckyOS 0.7.0，CLI / SDK 0.7.223，Deno 2.9.2。对照仓库 `/home/bucky/work/buckyos` 的 `2da9d484c`，运行节点构建标识以 `ae3307d7` 开头，两者版本可能不同。`check.py` 报告已激活且核心服务可达，同时对部分端口的监听进程归属及近期 scheduler PID 变化给出警告。本次未重启服务。
 
+## 0.11.0 私人教练
+
+2026-12-16，233，CLI / WebSDK 0.7.223。对应 [#855 的 DID Object 建议](https://github.com/buckyos/buckyos/issues/855#issuecomment-7729002070)。[操作](README.md#私人教练0110-实验)及[协议与边界](AGENT-PLAY.md#0110-只读教练)。
+
+**实机结论（2026-12-17）**　Jarvis 的内置 `read` 成功读取本区 HTTPS 棋局对象。指定手复盘两次在重新发现对象时被拒，尚无实机 `review` 成功样本。
+
+已提交 [#875 本区对象动作发现缺少会话](https://github.com/buckyos/buckyos/issues/875)，含实机记录与六组隔离复现。详见[私人教练的 DID Object 延迟与上下文成本](COACH-RESEARCH.md)。本版保留现有鉴权和复盘失败即停的行为。 已提交 [DID Object 性能 #876](https://github.com/buckyos/buckyos/issues/876)，并在 [#855 补充上下文预算对照](https://github.com/buckyos/buckyos/issues/855#issuecomment-7802173048)。[资源分享回调 #850 的修复](https://github.com/buckyos/buckyos/commit/9d4abdc438d3d9890c10ed497b6aefbb3f0cf280) 已进入 BuckyOS 本地源码，实机 Control Panel 仍运行早于修复的构建，详见[连接复用对照](COACH-RESEARCH.md#连接复用对照)。
+
+### OOD 实测与问题反馈
+
+系统 AI 执白，Jarvis 担任只读教练。棋局中曾悔棋，终局版本 v32 共 28 手。根据 Jarvis 工作日志、网关请求、棋局存档和 AICC 记录交叉核对。耗时从用户消息入库算到正式回答进入用户收件箱，含工具执行时间。
+
+| 提问 | 对象与工具结果 | 耗时 | 主对话调用 | 首次输入 Token | 本轮总 Token |
+|---|---|---:|---:|---:|---:|
+| 分析局势，v9 | 8 手，末手白 K11，棋谱一致 | 38.31 秒 | 2 | 63,883 | 128,478 |
+| 分析局势，v32 | 28 手，末手白 L11，白胜，棋谱一致 | 37.00 秒 | 2 | 64,589 | 129,908 |
+| 复盘第 26 手，v32 | 读棋及查看动作声明成功，重新发现卡片失败 | 54.02 秒 | 4 | 65,377 | 263,502 |
+| 复盘第 27 手，v32 | 读棋成功，重新发现卡片失败 | 38.02 秒 | 3 | 66,517 | 200,368 |
+
+- [会话与用量实测 #855](https://github.com/buckyos/buckyos/issues/855#issuecomment-7801133957)。上一轮 Jarvis 在另一局执白，此后四轮教练沿用同一个 OpenDAN UI Session。11 次 `llm.chat` 的 `messages` 均含旧局标识。实际模型为 `gpt-6.3-astra:reasoning-medium`，合计输入 720,540（含缓存读取 104,960），输出 1,716，共 722,256 Token。不含摘要或对手请求。旧局历史只是输入的一部分，不能据此推算隔离能节省的费用。
+- [消息顺序 #874](https://github.com/buckyos/buckyos/issues/874)。前两轮提问的排序时间分别比入库时间晚 6.895 和 7.112 秒，Agent 占位消息排在提问之前，正式回复编辑占位后仍留在原位。用六条脱敏记录回放 Desktop 排序与编辑合并代码，两次均复现。建议优先保证提问和回答的因果顺序。
+
+### 指定手复盘的身份对照
+
+实机的内置 `read` 能读取 `position`，重复读取时工具会提示与上次结果相同。第 26 手还读到了声明为 `effect: read` 的 `review`。两轮都通过 `shell` 执行 `agent_tool xcall`，随后只看到一次对象卡片 GET，未进入描述读取或 `POST /methods/review`。工具返回 `PERMISSION_DENIED: provider denied discovery`，应用面板显示「请求未携带本区会话」（`missing_token`）。
+
+用本机安装的 `agent_tool`、虚拟会话、回环 HTTPS 模拟服务和测试域名 `gomoku.zone.test` 做隔离对照。保持对象和参数不变，分别测试第 26、27 手。
+
+| 测试进程的 `BUCKYOS_TOOL_ENDPOINT` | 卡片请求携带测试会话 | 结果 |
+|---|---|---|
+| `http://host.docker.internal:3180` | 否 | 仅卡片 GET，复现发现被拒 |
+| `https://zone.test` | 是 | 卡片、描述和动作成功，两个整数参数与请求一致 |
+| `https://somewhere-else.test` | 否 | 对无关 Zone 保持隔离 |
+
+[OpenDAN 的内置读取器](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/opendan/src/loader.rs#L334-L342) 和 [Worker 的工具端点](https://github.com/buckyos/buckyos/blob/2da9d484c/src/kernel/node_daemon/src/app_loader.rs#L4715-L4720) 使用不同运行环境。[客户端判断](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/agent-did-object-lib/src/zone.rs#L25-L126) 在工具端点为 HTTP 网关时无法从中推导本区 HTTPS 域名。隔离实验复现了这个条件，尚未直接读取线上子进程环境。建议由平台提供可信本区来源，保留外区隔离。不要在真实会话中手工传入令牌、覆盖端点或放开卡片鉴权。
+
+### 本地回环验证和限制
+
+- 真实 `agent_tool read` 和 WebSDK `DIDObjectClient` 从新版应用读到同一盘棋，首手 112 对应 H8。两端调用 `review` 的结果一致，终局后旧版本请求被拒绝，撤销后无法再发现卡片。测试通过桌面和手机尺寸的 Chromium 操作。会话后端和 Verify Hub 使用模拟实现，实际工具由测试脚本调用。
+- 路由方面，SDK 无法解析未注册的短名 `obj://gomoku/…`。完整应用 ID 能解析到服务路径，233 旧版部署上的匿名探测返回 503。0.11.0 改由应用现有 Web 端点提供对象。若普通 App 可以声明标准对象路由、通过 SDK 获得有效对象入口，开发者就无需自行拼接域名和路径。
+- 身份方面，[OpenDAN](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/opendan/src/service.rs#L196-L247) 可以使用 Agent 的应用主体。[Verify Hub](https://github.com/buckyos/buckyos/blob/2da9d484c/src/kernel/verify_hub/src/main.rs#L1990-L2028) 支持校验指定目标。[工具客户端](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/agent-did-object-lib/src/zone.rs#L92-L127) 按 Zone 和网关判断是否附带本区会话。两个回环端口的对照实验里，工具没有向另一来源发送凭据，WebSDK 会使用调用者配置的令牌回调。应固定受信地址。平台若提供面向具体对象、动作和任务的可撤销委托，就能缩小到单次复盘，避免服务自行管理 Agent 级授权。
+- 工具发现方面，[默认摘要](https://github.com/buckyos/buckyos/blob/2da9d484c/src/frame/agent-did-object-lib/src/adapters/did_object.rs#L620-L676) 没有展开动作参数表和完整风险级别。实验在描述里补充必填参数，显式声明 `read_only`。建议工具统一展示必填项、类型和风险，方便 Agent 按手册判断能否调用。
+- 会话方面，更换对象地址仍复用同来源、同 Agent 和记忆模式的聊天。已有来源会话能通过 ID 恢复，无法在 Agent 目标中添加业务标识、强制新建开关或标题。建议继续保留 [#855](https://github.com/buckyos/buckyos/issues/855) 的诉求。对象访问成功只能确认数据已送到调用方，平台仍缺少嵌入消息与工具结果之间可供普通应用查询的关联标识。
+
+### OOD 验收
+
+优先授权一盘已结束的棋局，选择「复盘指定手」和中间的一手，提问一次。等几秒后展开面板中的「DID Object」，记录局号、版本、棋谱与复盘次数，再核对 Jarvis 回答。撤销后换局测试，检查是否读到新局号。授权期间如果有人悔棋，请重新确认版本再提问。日常对战、教练和自动化使用的模型费用仍可能计入同一用户。
+
+| 看到的结果 | 优先检查 |
+|---|---|
+| 卡片、描述、棋谱、复盘和拒绝次数全为 0 | 对话是否就绪、模型有没有发起工具调用、Agent 能否解析和访问应用 HTTPS 域名。只有回复文字无法确认工具读过棋局。 |
+| `missing_token` 或 `wrong_token` | 对象服务收到请求但没有本区 Bearer 或不符合 Verify Hub 会话格式，核对工具的 Zone 识别和网关转发。 |
+| `wrong_instance` 或 `wrong_identity` | 目标实例、所属账号或主体与授权不符，检查当前教练和运行时身份。不要粘贴用户令牌或改用公开访问。 |
+| `invalid_token` 或 `verify_unavailable` | 核对会话有效期、目标校验和 Verify Hub 可用性。 |
+| 棋谱次数增加，复盘次数为 0 | 能读属性，可能只看全谱回答。核对是否执行 `xcall review`、有无 `bad_params`、`unsupported` 或 `stale_revision`。 |
+| 复盘次数增加且手数匹配 | 已观察到指定前缀被读取。再核对实际回答中的落点、版本和局号，不能据此推断模型正确理解了棋局。 |
+
+「设置 → 导出 JSON」里的 `kind=coach` 记录连接时是否复用会话，以及面板每约 4 秒采样的访问计数。服务端可按短局号查找 `gomoku.coach`。其中 `prompt` 仅表示已生成提示，`position` 和 `review` 表示对象服务生成了相应结果。卡片和描述统计为累计次数，每份授权最多逐条打印前 10 次拒绝。应用的教练日志不记录凭据、完整对象地址、完整局号、棋谱、会话 ID 和聊天内容。系统组件及模型服务有各自的记录策略。
+
 ## 0.10.0 松间棋手
 
 2026-12-15，233，BuckyOS CLI / WebSDK 0.7.223。对照 [#855 的回复](https://github.com/buckyos/buckyos/issues/855#issuecomment-7712421892) 和 [#859 的回复](https://github.com/buckyos/buckyos/issues/859#issuecomment-7712536258)，保留 AICC 单次选点、用户自己的 Jarvis 和双端邀请。新增应用控制的 xLLM 棋手。[操作步骤](README.md#松间棋手xllm-实验)和[服务端实现](app/xllm.ts)。
@@ -161,7 +220,7 @@
 
 **暂缓独立反馈的两项。** [创建 Agent](https://github.com/buckyos/buckyos/blob/c3b2466dadbb05d617c5b00b38273770ee428f7b/src/frame/control_panel/src/agent_mgr.rs#L3522-L3529) 对共享开关返回 `sharing_unsupported`，B 让自己的 Jarvis 执白无需开放给 A。休闲局可保留 `assisted` 作为白方声明。若赛事要求核验来源，可在 [#857](https://github.com/buckyos/buckyos/issues/857) 或 [#859](https://github.com/buckyos/buckyos/issues/859) 补充由受信服务签署的结果回执，绑定棋局、版本、请求、执行身份和落点。回执只能说明签发方确认了哪次交付，无法保证没有人类干预。
 
-**本区先验证 DID Object。** [维护者在 #855 的建议](https://github.com/buckyos/buckyos/issues/855#issuecomment-7729002070) 可先用于私人教练。让 B 的五子棋提供本区棋局对象，先验证 Jarvis 能否按权限读到当前版本和棋谱，再试一次受限落子。[对象属性与动作](https://github.com/buckyos/buckyos/blob/c3b2466dadbb05d617c5b00b38273770ee428f7b/src/kernel/buckyos-api/src/did_object_provider.rs#L210-L259) 和 [Agent 调用已声明动作](https://github.com/buckyos/buckyos/blob/c3b2466dadbb05d617c5b00b38273770ee428f7b/src/frame/agent-did-object-lib/src/adapters/did_object.rs#L454-L478) 有实现依据。[Agent 客户端](https://github.com/buckyos/buckyos/blob/c3b2466dadbb05d617c5b00b38273770ee428f7b/src/frame/agent-did-object-lib/src/zone.rs#L112-L124) 只向本区地址附带本区会话，跨 Zone 访问私有棋局仍需单独验证委托。
+**本区先验证 DID Object。** 根据[维护者在 #855 的建议](https://github.com/buckyos/buckyos/issues/855#issuecomment-7729002070)，已用实际工具和模拟服务验证[只读教练、结构化落子与会话选择](AGENT-PLAY.md#did-object-与私人教练)。棋局对象可以分开读取和校验，同一应用、Agent 和记忆模式仍复用最近的嵌入会话。本区 HTTPS 棋局的属性读取已通过实测，[指定手复盘的身份对照](#指定手复盘的身份对照)记录了动作发现失败的条件。跨 Zone 访问私有棋局仍需单独验证委托。
 
 ### 本地验证和实机复测
 

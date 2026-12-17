@@ -179,6 +179,7 @@
               <button id="history" aria-haspopup="dialog"><svg><use href="#timeIcon"/></svg>用时记录</button>
               <button id="showAI" aria-controls="analysis" aria-expanded="false" hidden><svg><use href="#spark"/></svg>AI 详情</button>
               <button id="showChat" aria-controls="chatPane" aria-expanded="true" hidden><svg><use href="#chatIcon"/></svg>对话</button>
+              <button id="showCoach" aria-controls="coachPane" aria-expanded="false" hidden><svg><use href="#book"/></svg>私人教练</button>
             </div>
             <div class="gameActions">
               <button id="undo" class="primary quiet" aria-haspopup="dialog" hidden></button>
@@ -190,9 +191,54 @@
               <button id="endGame" aria-haspopup="dialog" hidden>结束对局</button>
             </div>
             <p id="message" role="status" hidden></p>
+            <details id="recent" hidden>
+              <summary>最近的棋局 · 复盘</summary>
+              <nav aria-label="可复盘的棋局"></nav>
+            </details>
           </div>
         </aside>
-        <section id="chatPane" hidden aria-label="Agent 对话">
+        <section id="coachPane" class="chatPanel" hidden aria-label="私人教练">
+          <div class="inspectorHead">
+            <h2><svg><use href="#book"/></svg>私人教练<small>实验</small></h2>
+            <button id="reloadCoach" title="重新连接" aria-label="重新连接教练"><svg><use href="#restart"/></svg></button>
+            <button id="hideCoach" title="收起不会撤销授权" aria-label="收起教练"><svg><use href="#close"/></svg></button>
+          </div>
+          <div id="coachIntro">
+            <div class="coachText">
+              <h3>请教一手棋</h3>
+              <p id="coachBoard"></p>
+              <div id="coachMoves" aria-label="最近的落点"></div>
+              <p>请自己的 Agent 分析攻守、推荐下一手或复盘关键落子。</p>
+              <label for="coachSelect">选择教练</label>
+              <select id="coachSelect"></select>
+              <p>仅可读取这一局的棋谱和结果，不能落子。授权最长 15 分钟，将替换本应用之前的教练授权。</p>
+              <button class="primary" id="grantCoach" disabled>授权只读本局</button>
+              <p>授权不会自动提问。提问会使用你的 AI 额度，系统可能复用之前的对话。</p>
+            </div>
+          </div>
+          <div id="coachTools" hidden>
+            <div class="coachLine"><strong id="coachIdentity"></strong><button id="revokeCoach">撤销授权</button></div>
+            <p id="coachScope"></p>
+            <div class="coachLine">
+              <select id="coachTopic" aria-label="请教内容">
+                <option value="position">分析局势</option>
+                <option value="suggest">推荐下一手</option>
+                <option value="review">复盘指定手</option>
+                <option value="summary">总结全局</option>
+              </select>
+              <select id="coachPly" aria-label="复盘手数" hidden></select>
+              <button class="primary" id="askCoach" disabled>提问</button>
+            </div>
+            <details id="coachAudit">
+              <summary id="coachRead"></summary>
+              <p id="coachCounts"></p>
+              <p id="coachSession"></p>
+            </details>
+          </div>
+          <div id="coachConversation" hidden></div>
+          <p id="coachStatus" role="status"></p>
+        </section>
+        <section id="chatPane" class="chatPanel" hidden aria-label="Agent 对话">
           <div class="inspectorHead">
             <h2><svg><use href="#chatIcon"/></svg><span id="chatName"></span></h2>
             <button id="reloadChat" title="重新连接会话" aria-label="重新连接会话"><svg><use href="#restart"/></svg></button>
@@ -243,6 +289,7 @@
         aria-label="关闭"><svg><use href="#close"/></svg></button>
       <h2>对弈规则</h2>
       <ol>
+        <li>安装账号可在对局中或结束后打开「私人教练」。Agent 对战需先结束，受邀方和应战镜像不开放。教练可查看授权期间的本局棋谱，收起面板不会撤销授权。撤销后已发送的对话和已读取的内容仍会保留。</li>
         <li>双方在 15 × 15 的棋盘交叉点上轮流落子，黑棋先手。通常由房主执黑，好友、系统 AI 或 Agent 执白。</li>
         <li>选择「我的 Agent → 黑方棋手 → 邀请好友挑战」，指定好友的 DID。好友执黑，你的 Agent 执白。你可以观战、追加发送次数或结束对局。请保持棋局页面在线，离开后新棋谱会等你回来再发送。好友看不到你的对话。挑战局不支持本地代下。</li>
         <li>Agent 对战每手发送完整棋谱，默认首手附规则和回传命令。选用 Gomoku Skill 时需先安装手册并加入棋手的 UI 集合。旧对话可能尚未加载手册。棋手需有读写权限，并能用 BuckyOS 命令交回落点。若棋手忘记约定或超时，可补全规则重发。自己执黑时也可以请本地棋手代下一手。</li>

@@ -38,6 +38,7 @@ import {
 } from "./agent.ts";
 import { awayGame, importBoard, mirror } from "./away.ts";
 import { watchMoves } from "./agent-watch.ts";
+import { Coach } from "./coach.ts";
 import type { Notifications } from "./kernel.ts";
 import build from "./sdk/gomoku-build.json" with { type: "json" };
 
@@ -79,6 +80,7 @@ const files: Record<string, string> = {
   "game.js": "text/javascript;charset=utf-8",
   "away.js": "text/javascript;charset=utf-8",
   "agent.js": "text/javascript;charset=utf-8",
+  "coach.js": "text/javascript;charset=utf-8",
   "diagnostics.js": "text/javascript;charset=utf-8",
   "turns.js": "text/javascript;charset=utf-8",
   "models.js": "text/javascript;charset=utf-8",
@@ -171,6 +173,7 @@ async function checkGroup(routing: Routing, id: string, tools: boolean): Promise
 export function makeApp(options: Options) {
   const { rooms, kernel, platform } = options;
   const bridge = platform?.agents;
+  const coach = platform?.objectOrigin && bridge ? new Coach(rooms, platform) : undefined;
   const zone = platform?.zone;
   const frameHost = zone && /^[a-z0-9.-]+(?::\d+)?$/i.test(zone)
     ? zone
@@ -559,7 +562,7 @@ export function makeApp(options: Options) {
         );
       }
       if (path === "/api/config") {
-        return reply({ zone: platform?.zone ?? null, version: build.version });
+        return reply({ zone: platform?.zone ?? null, version: build.version, coach: !!coach });
       }
     }
     if (
@@ -572,8 +575,13 @@ export function makeApp(options: Options) {
       }
       return reply(result);
     }
+    const object = /^\/objects\/rooms\/([a-f0-9-]{36})(\/.*)?$/.exec(path);
+    if (object && coach) {
+      const { data, status } = await coach.handle(req, object[1], object[2] ?? "", () => body(req));
+      return reply(data, status);
+    }
     const match =
-      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis|agent|sync))?$/
+      /^\/api\/rooms\/([a-f0-9-]{36})(?:\/(ticket|join|socket|play|analysis|agent|sync|coach))?$/
         .exec(
           path,
         );
@@ -642,9 +650,12 @@ export function makeApp(options: Options) {
       }
     }
     if (!match && get) {
+      const recent: { id: string; count: number; winner: Room["winner"] }[] = [];
+      const active = rooms.active(identity, coach && identity.owner ? recent : undefined);
       return reply({
         canCreate: identity.owner,
-        rooms: rooms.active(identity),
+        rooms: active,
+        ...(recent.length && { recent }),
       });
     }
     if (!match && post) {
@@ -727,6 +738,7 @@ export function makeApp(options: Options) {
           if (away) importBoard(room, history);
           rooms.put(room);
         }
+        coach?.release(selected.id);
       } else if (opponent === "ai" || opponent === "xllm") {
         if (opponent === "xllm" && !platform) throw new Problem(400, "松间棋手需要 BuckyOS AI 服务");
         if (did) throw new Problem(400, "AI 对局不接受好友 DID");
@@ -759,6 +771,11 @@ export function makeApp(options: Options) {
     }
     const authorized = rooms.get(id);
     seat(authorized, identity);
+    if (action === "coach") {
+      if (!coach || !identity.owner) throw new Problem(403, "仅安装账号可使用私人教练");
+      if (!get && !post) throw new Problem(405, "请求方式错误");
+      return reply({ coach: await coach.manage(id, identity, post ? await body(req) : undefined) });
+    }
     if (post && action === "sync") {
       if (!identity.owner || !authorized.agent?.away) {
         throw new Problem(403, "仅限应战的安装账号");
